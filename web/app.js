@@ -12025,6 +12025,53 @@ async function nativeMediaPost(route,body,signal){
     // the exact Drive version and inspected Manifest baseline are not.
     return aiReviewMatches(p,item,live,row,p.note);
   }
+  // Bulk AI uses the existing native reservation cap and the same proposal store.
+  const AI_BULK_SIZES=[5,10,25,50,100];
+  const AI_BULK_RESERVE=6300000; // nanoUSD: upper preflight estimate, not actual charges
+  function aiBulkEligible(i){
+    if(!i||i.demo||i.newInDrive||!aiReviewID(i.id)||!aiReviewRow(i.manifestRow)||
+       !Number.isSafeInteger(i.size)||i.size<1||i.size>20*1024*1024||typeof i.name!=='string'||typeof i.folder!=='string')return false;
+    const ext=(/\.[^.]+$/.exec(i.name)||[''])[0].toLowerCase();
+    return (i.mime==='image/jpeg'&&['.jpg','.jpeg'].includes(ext))||
+      (i.mime==='image/png'&&ext==='.png')||(i.mime==='image/webp'&&ext==='.webp');
+  }
+  function aiBulkPlan(items,proposals,{scope='pending',filter='',size=10}={}){
+    if(!AI_BULK_SIZES.includes(size)||!['pending','missing','all'].includes(scope)||!Array.isArray(items)||!Array.isArray(proposals))
+      throw Error('Invalid bulk scan settings.');
+    const seen=new Set(proposals.map(p=>p.id)),query=String(filter).trim().toLowerCase();
+    const capacity=Math.max(0,AI_REVIEW_LIMIT-proposals.length),result=[];
+    let eligible=0;
+    for(const i of items){
+      if(!aiBulkEligible(i)||seen.has(i.id))continue;
+      if(query&&!String(i.name+' '+i.folder).toLowerCase().includes(query))continue;
+      if(scope==='pending'&&i.stage!=='pending')continue;
+      if(scope==='missing'&&i.hasDescription&&i.hasTags)continue;
+      seen.add(i.id);eligible++;
+      if(result.length<Math.min(size,capacity))result.push({id:i.id,name:i.name,folder:i.folder,mime:i.mime,size:i.size,row:i.manifestRow});
+    }
+    return {items:result,eligible,capacity};
+  }
+  function aiBulkBudget(status,count,model){
+    if(!status||status.configured!==true||status.model!==model||
+       !Number.isSafeInteger(status.spentNanoUSD)||status.spentNanoUSD<0||
+       !Number.isSafeInteger(status.capNanoUSD)||status.capNanoUSD!==8000000000||
+       !Number.isSafeInteger(count)||count<1||count>100)
+      throw Error('AI configuration or budget changed; preview again.');
+    if(count*AI_BULK_RESERVE>status.capNanoUSD-status.spentNanoUSD)
+      throw Error('Not enough estimated budget for this batch. Choose fewer images.');
+    return count*AI_BULK_RESERVE;
+  }
+  async function aiBulkSequential(items,{active,cancelled,inspect,onProgress}){
+    let saved=0,failed=null;
+    for(const item of items){
+      if(!active()||cancelled())break;
+      onProgress({saved,current:item,total:items.length});
+      try{await inspect(item);saved++;}
+      catch(e){failed={id:item.id,name:item.name,message:String(e.message||e)};break;}
+      onProgress({saved,current:null,total:items.length});
+    }
+    return {saved,failed,stopped:saved<items.length&&!failed};
+  }
   function aiReviewWorkspace(){
     const ctx=state.connected?activityContext():null;
     if(!ctx||!aiReviewID(ctx.account)||!aiReviewID(ctx.sheetId))throw Error('Connect the verified Drive account and inventory first.');
@@ -12051,15 +12098,15 @@ async function nativeMediaPost(route,body,signal){
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
     const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='✧ AI Studio';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog settings-dialog';dlg.setAttribute('aria-label','AI Studio');
-    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">OPTIONAL · GEMINI</p><h2>AI Studio</h2></div><button type="button" class="icon-button" data-ai="close" aria-label="Close">×</button></div><p data-ai="engine" class="field-help" role="status"></p><p class="dialog-copy">Cloud analysis is optional. The Windows app encrypts your API key. AI suggestions are private drafts. Drive and Sheet writes still require your separate existing approvals.</p><label class="field-label">Gemini API key<input data-ai="key" class="field" type="password" autocomplete="off" placeholder="Paste AQ. authorization key or legacy key"></label><label class="field-label">Model<select data-ai="model" class="field"><option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select></label><div class="dialog-actions"><button type="button" class="btn outline" data-ai="forget">Forget key</button><button type="button" class="btn primary" data-ai="save">Save AI settings</button></div><p data-ai="message" role="status" aria-live="polite" style="overflow-wrap:anywhere"></p><p data-ai="budget" role="status"></p><p class="field-help">Estimated standard API costs, UTC calendar month. $8 app-only limit; not a Google billing limit. Unknown charges retain their reservation.</p><div class="preference-section"><button type="button" class="btn outline" data-ai="test">Test Gemini connection (paid request)</button><label class="field-label">Local image test (JPEG or PNG, resized locally)<input type="file" data-ai="file" accept="image/jpeg,image/png" class="field"></label><button type="button" class="btn outline" data-ai="image">Analyze selected image</button><hr><label class="field-label">Find a catalog image<input data-ai="search" type="search" class="field" placeholder="Filter by filename or folder"></label><label class="field-label">Choose a Drive image<select data-ai="drive" class="field"></select></label><p class="field-help">Only JPEG, PNG and WebP still images up to 20 MiB. Choose an exact file; a resized copy is sent only after approval. Suggestions do not change your library.</p><button type="button" class="btn outline" data-ai="inspect">Inspect Drive image</button><p data-ai="meta" role="status"></p><pre data-ai="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><details open><summary>AI proposal inbox · local only</summary><p class="field-help">Drive inspections with a stable Manifest row are saved here. Local file tests are not added. Category remains a local draft. Filenames can enter a separate one-file approval workflow.</p><label class="field-label">Saved proposal<select class="field" data-ai="queue"></select></label><p data-ai="baseline" class="field-help" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ai="qname" maxlength="96"></label><label class="field-label">Description<textarea class="field" data-ai="qdesc" maxlength="2000" rows="4"></textarea></label><label class="field-label">Tags<input class="field" data-ai="qtags" maxlength="400"></label><label class="field-label">Category<select class="field" data-ai="qcat"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><div class="dialog-actions"><button class="btn outline" type="button" data-ai="qsave">Save proposal edits</button><button class="btn outline" type="button" data-ai="qdelete">Delete proposal</button><button class="btn outline" type="button" data-ai="qexport">Export proposals</button></div><label><input type="checkbox" data-ai="usedesc" checked> Use proposed description</label><label><input type="checkbox" data-ai="usetags" checked> Use proposed tags</label><button class="btn primary" type="button" data-ai="handoff">Open in human review editor</button><div class="dialog-actions"><a data-ai="qoriginal" class="btn outline" target="_blank" rel="noopener noreferrer" hidden>Inspect original in Drive</a><button class="btn outline" type="button" data-ai="qrename">Prepare AI filename rename &amp; sync</button></div><p class="field-help">Inspect the original yourself before preparing a rename. Only one filename is staged, with separate Drive and Sheet consent, final approval, read-back and recovery. Manifest R is not changed.</p><p class="field-help">Rechecks Drive version, exact Manifest cells and local review before opening. Nothing is saved as reviewed until you inspect and approve in the existing editor. Then use Sheet Approvals to synchronize.</p><p data-ai="qstatus" role="status" style="overflow-wrap:anywhere"></p></details><details><summary>Recent estimated usage</summary><pre data-ai="history" style="white-space:pre-wrap"></pre></details></div>';
+    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">OPTIONAL · GEMINI</p><h2>AI Studio</h2></div><button type="button" class="icon-button" data-ai="close" aria-label="Close">×</button></div><p data-ai="engine" class="field-help" role="status"></p><p class="dialog-copy">Cloud analysis is optional. The Windows app encrypts your API key. AI suggestions are private drafts. Drive and Sheet writes still require your separate existing approvals.</p><label class="field-label">Gemini API key<input data-ai="key" class="field" type="password" autocomplete="off" placeholder="Paste AQ. authorization key or legacy key"></label><label class="field-label">Model<select data-ai="model" class="field"><option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select></label><div class="dialog-actions"><button type="button" class="btn outline" data-ai="forget">Forget key</button><button type="button" class="btn primary" data-ai="save">Save AI settings</button></div><p data-ai="message" role="status" aria-live="polite" style="overflow-wrap:anywhere"></p><p data-ai="budget" role="status"></p><p class="field-help">Estimated standard API costs, UTC calendar month. $8 app-only limit; not a Google billing limit. Unknown charges retain their reservation.</p><div class="preference-section"><button type="button" class="btn outline" data-ai="test">Test Gemini connection (paid request)</button><label class="field-label">Local image test (JPEG or PNG, resized locally)<input type="file" data-ai="file" accept="image/jpeg,image/png" class="field"></label><button type="button" class="btn outline" data-ai="image">Analyze selected image</button><hr><label class="field-label">Find a catalog image<input data-ai="search" type="search" class="field" placeholder="Filter by filename or folder"></label><label class="field-label">Choose a Drive image<select data-ai="drive" class="field"></select></label><p class="field-help">Only JPEG, PNG and WebP still images up to 20 MiB. Choose an exact file; a resized copy is sent only after approval. Suggestions do not change your library.</p><button type="button" class="btn outline" data-ai="inspect">Inspect Drive image</button><hr><details open><summary>Bulk AI processing · indexed images</summary><p class="field-help">Preview exact files, then approve one paid batch. Saved proposals are skipped. Images are analyzed one at a time; no Drive or Sheet edits.</p><label class="field-label">Scope<select class="field" data-ai="bscope"><option value="pending">Needs review (default)</option><option value="missing">Missing descriptions or tags</option><option value="all">All eligible indexed images</option></select></label><label class="field-label">Filename or folder filter<input class="field" data-ai="bfilter" maxlength="200" placeholder="Optional filter"></label><label class="field-label">Maximum images<select class="field" data-ai="bsize"><option>5</option><option selected>10</option><option>25</option><option>50</option><option>100</option></select></label><div class="dialog-actions"><button class="btn outline" type="button" data-ai="bpreview">Preview batch</button><button class="btn primary" type="button" data-ai="bstart" disabled>Approve &amp; scan</button><button class="btn outline" type="button" data-ai="bcancel" disabled>Stop after current image</button></div><progress data-ai="bprogress" max="1" value="0" style="width:100%"></progress><p data-ai="bstatus" role="status" aria-live="polite" style="overflow-wrap:anywhere"></p><pre data-ai="blist" style="max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><p class="field-help">The queue stops on the first failure or when requested. Successfully saved proposals survive restarts; preview again to continue. An in-flight request can still cost credits. Native estimated monthly cap remains authoritative.</p></details><p data-ai="meta" role="status"></p><pre data-ai="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><details open><summary>AI proposal inbox · local only</summary><p class="field-help">Drive inspections with a stable Manifest row are saved here. Local file tests are not added. Category remains a local draft. Filenames can enter a separate one-file approval workflow.</p><label class="field-label">Saved proposal<select class="field" data-ai="queue"></select></label><p data-ai="baseline" class="field-help" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ai="qname" maxlength="96"></label><label class="field-label">Description<textarea class="field" data-ai="qdesc" maxlength="2000" rows="4"></textarea></label><label class="field-label">Tags<input class="field" data-ai="qtags" maxlength="400"></label><label class="field-label">Category<select class="field" data-ai="qcat"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><div class="dialog-actions"><button class="btn outline" type="button" data-ai="qsave">Save proposal edits</button><button class="btn outline" type="button" data-ai="qdelete">Delete proposal</button><button class="btn outline" type="button" data-ai="qexport">Export proposals</button></div><label><input type="checkbox" data-ai="usedesc" checked> Use proposed description</label><label><input type="checkbox" data-ai="usetags" checked> Use proposed tags</label><button class="btn primary" type="button" data-ai="handoff">Open in human review editor</button><div class="dialog-actions"><a data-ai="qoriginal" class="btn outline" target="_blank" rel="noopener noreferrer" hidden>Inspect original in Drive</a><button class="btn outline" type="button" data-ai="qrename">Prepare AI filename rename &amp; sync</button></div><p class="field-help">Inspect the original yourself before preparing a rename. Only one filename is staged, with separate Drive and Sheet consent, final approval, read-back and recovery. Manifest R is not changed.</p><p class="field-help">Rechecks Drive version, exact Manifest cells and local review before opening. Nothing is saved as reviewed until you inspect and approve in the existing editor. Then use Sheet Approvals to synchronize.</p><p data-ai="qstatus" role="status" style="overflow-wrap:anywhere"></p></details><details><summary>Recent estimated usage</summary><pre data-ai="history" style="white-space:pre-wrap"></pre></details></div>';
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-ai="'+n+'"]');
     let nonce='', busy=false, configured=false, requestEpoch=0;
     const eligible=i=>!i.demo&&['image/jpeg','image/png','image/webp'].includes(i.mime)&&Number.isSafeInteger(i.size)&&i.size>0&&i.size<=20*1024*1024;
     const qfields=['qname','qdesc','qtags','qcat','usedesc','usetags','qsave','qdelete','handoff','qrename'];
-    let queueContext=null;
+    let queueContext=null, bulkPlan=null, bulkRunning=false, bulkStop=false;
     function clearQueue(){
-      queueContext=null;el('qoriginal').hidden=true;el('qoriginal').removeAttribute('href');el('queue').replaceChildren(new Option('No proposal selected',''));
+      queueContext=null;el('qoriginal').hidden=true;el('qoriginal').style.display='none';el('qoriginal').removeAttribute('href');el('queue').replaceChildren(new Option('No proposal selected',''));
       el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
       el('usedesc').checked=true;el('usetags').checked=true;
       for(const n of qfields)el(n).disabled=true;el('qexport').disabled=true;el('qstatus').textContent='';
@@ -12083,12 +12130,12 @@ async function nativeMediaPost(route,body,signal){
       return {ctx,p};
     }
     function loadQueueSelection(){
-      el('qoriginal').hidden=true;el('qoriginal').removeAttribute('href');el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
+      el('qoriginal').hidden=true;el('qoriginal').style.display='none';el('qoriginal').removeAttribute('href');el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
       for(const n of qfields)el(n).disabled=true;
       if(!el('queue').value)return;
       try{
         const {p}=selectedProposal();
-        el('qoriginal').href='https://drive.google.com/open?id='+encodeURIComponent(p.id);el('qoriginal').hidden=false;
+        el('qoriginal').href='https://drive.google.com/open?id='+encodeURIComponent(p.id);el('qoriginal').hidden=false;el('qoriginal').style.display='';
         el('baseline').textContent='Original: '+p.original+'\nFolder: '+p.folder+'\nDrive version: '+p.version+' · Manifest row '+p.row+'\nCurrent Sheet review: '+p.before.review+'\nExisting description: '+(p.note?.description??p.before.description)+'\nExisting tags: '+(p.note?.tags??p.before.tags)+(p.note?' \nExisting personal review: '+p.note.status:'');
         el('qname').value=p.filename;el('qdesc').value=p.description;el('qtags').value=p.tags;el('qcat').value=p.category;
         el('usedesc').checked=true;el('usetags').checked=true;
@@ -12097,7 +12144,7 @@ async function nativeMediaPost(route,body,signal){
     }
     function editedProposal(p){return aiReviewNormalize({...p,filename:el('qname').value.trim(),description:el('qdesc').value.trim(),tags:el('qtags').value.trim(),category:el('qcat').value});}
     async function queueAction(action){
-      if(busy)return;busy=true;
+      if(busy)return;busy=true;bulkInvalidate();bulkControls();
       const ticket=++requestEpoch,epoch=state.authEpoch;
       for(const n of [...qfields,'qexport','queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=true;
       try{
@@ -12151,7 +12198,7 @@ async function nativeMediaPost(route,body,signal){
         $('imageDialog').showModal();requestThumb(item,{priority:true});
       }catch(e){el('qstatus').textContent=e.message;}
       finally{
-        busy=false;for(const n of ['qexport','queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=false;
+        busy=false;restoreAiControls();
         // Do not reload fields here: keep unsaved edits and error text intact.
         if(dlg.open&&queueContext&&el('queue').value)for(const n of qfields)el(n).disabled=false;
       }
@@ -12184,23 +12231,108 @@ async function nativeMediaPost(route,body,signal){
       show(d);
       return d;
     }
-    async function run(action){
-      if(busy)return;busy=true;
-      for(const n of [...qfields,'qexport','queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=true;
-      el('message').textContent='Working…';
+    const bulkFields=['bscope','bfilter','bsize','bpreview','bstart'];
+    const regularFields=[...qfields,'qexport','queue','save','forget','test','image','inspect','model','key','file','search','drive'];
+    function bulkInvalidate(){
+      bulkPlan=null;el('bstart').disabled=true;
+      if(!bulkRunning){el('blist').textContent='';el('bstatus').textContent='Preview a batch to select exact images.';el('bprogress').max=1;el('bprogress').value=0;}
+    }
+    function bulkControls(){
+      for(const n of bulkFields)el(n).disabled=busy||bulkRunning||(n==='bstart'&&!bulkPlan);
+      el('bcancel').disabled=!bulkRunning||bulkStop;
+      el('close').disabled=bulkRunning;
+    }
+    function restoreAiControls(){
+      for(const n of ['queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=false;
+      for(const n of qfields)el(n).disabled=!(queueContext&&el('queue').value);
+      try{el('qexport').disabled=!queueContext||!aiReviewRead(queueContext).length;}catch{el('qexport').disabled=true;}
+      bulkControls();
+    }
+    async function aiInspectLock(fn,required=false){
+      if(!navigator.locks?.request){
+        if(required)throw Error('Bulk scans require a current browser or WebView2 with local scan locking.');
+        return fn();
+      }
+      return navigator.locks.request('jack-vault-ai-inspection',{ifAvailable:true,mode:'exclusive'},async lock=>{
+        if(!lock)throw Error('Another Vault window is inspecting images. Finish that scan first.');
+        return fn();
+      });
+    }
+    function bulkCurrentPlan(ctx){
+      return aiBulkPlan(state.images.map(i=>({...i,stage:reviewStage(i),hasDescription:!!effectiveDescription(i).trim(),hasTags:!!effectiveTags(i).trim()})),aiReviewRead(ctx),
+        {scope:el('bscope').value,filter:el('bfilter').value,size:Number(el('bsize').value)});
+    }
+    function bulkContextMatches(ctx,epoch,ticket){
+      return dlg.open&&ticket===requestEpoch&&epoch===state.authEpoch&&state.connected&&state.driveIdentity===ctx.account&&state.config.sheetId===ctx.sheetId;
+    }
+    async function bulkPreview(){
+      if(busy)return;busy=true;bulkInvalidate();bulkControls();
+      for(const n of regularFields)el(n).disabled=true;
       try{
-        if(action==='save'){const key=el('key').value.trim();el('key').value='';await call(action,{Key:key,Model:el('model').value});}
-        else if(action==='forget'){if(!confirm('Remove the protected Gemini key? Usage history stays.'))return;await call(action);}
-        else if(action==='test'){if(!configured)throw Error('Save a Gemini API key first.');if(!confirm('Send a small paid text request to Google Gemini?'))return;await call(action,{Consent:true});}
-        else if(action==='inspect'){
-          if(!configured)throw Error('Save a Gemini API key first.');
-          const item=state.images.find(i=>i.id===el('drive').value);
-          if(!state.connected||!item||!eligible(item))throw Error('Choose an eligible Drive image first.');
-          const selected={id:item.id,name:item.name,mime:item.mime,size:item.size}, epoch=state.authEpoch, account=state.driveIdentity, sheet=state.config.sheetId, ticket=++requestEpoch;
-          const active=()=>dlg.open&&ticket===requestEpoch&&state.connected&&state.authEpoch===epoch&&state.driveIdentity===account&&state.config.sheetId===sheet&&el('drive').value===selected.id;
-          const check=()=>{if(!active())throw Error('Selection or account changed; discard result.');};
-          el('result').textContent='';el('meta').textContent='';
-          if(!confirm('Send a resized copy of "'+selected.name+'" to Gemini for paid analysis? No file or Sheet changes.'))return;
+        if(!navigator.locks?.request)throw Error('Bulk scans require local scan locking in a current browser or WebView2.');
+        const ctx=aiReviewWorkspace(),epoch=state.authEpoch,ticket=++requestEpoch;
+        const status=await call('status');
+        if(!bulkContextMatches(ctx,epoch,ticket))throw Error('Workspace changed.');
+        const plan=bulkCurrentPlan(ctx);
+        if(!plan.items.length)throw Error(plan.capacity?'No eligible indexed images match. Saved proposals are skipped.':'Inbox full. Export or delete proposals first.');
+        const reserve=aiBulkBudget(status,plan.items.length,status.model);
+        bulkPlan={ctx,epoch,model:status.model,items:plan.items};
+        el('blist').textContent=plan.items.map((x,i)=>(i+1)+'. '+x.name+' · '+x.folder).join('\n');
+        el('bprogress').max=plan.items.length;el('bprogress').value=0;
+        el('bstatus').textContent=plan.items.length+' selected / '+plan.eligible+' eligible · '+plan.capacity+' inbox slots · conservative batch allowance USD '+(reserve/1e9).toFixed(4)+'. Actual costs normally lower.';
+      }catch(e){el('bstatus').textContent=e.message;}
+      finally{busy=false;restoreAiControls();}
+    }
+    async function bulkStart(){
+      if(busy||!bulkPlan)return;
+      const plan=bulkPlan;
+      busy=true;bulkRunning=true;bulkStop=false;bulkControls();
+      for(const n of regularFields)el(n).disabled=true;
+      const ticket=++requestEpoch,active=()=>bulkContextMatches(plan.ctx,plan.epoch,ticket);
+      let outcome=null;
+      try{
+        await aiInspectLock(async()=>{
+          if(!active())throw Error('Workspace changed; preview again.');
+          const status=await call('status');
+          if(!active())throw Error('Workspace changed.');
+          aiBulkBudget(status,plan.items.length,plan.model);
+          if(JSON.stringify(bulkCurrentPlan(plan.ctx).items)!==JSON.stringify(plan.items))throw Error('Eligible files changed; preview again.');
+          if(bulkStop||!confirm('Send resized copies of these '+plan.items.length+' exact Drive images to Google Gemini sequentially for paid analysis? No Drive or Sheet edits. Stop after the current image at any time.'))return;
+          outcome=await aiBulkSequential(plan.items,{active,cancelled:()=>bulkStop,
+            onProgress:({saved,current,total})=>{
+              el('bprogress').value=saved;
+              el('bstatus').textContent=saved+' / '+total+' proposals saved'+(current?' · Inspecting '+current.name:'');
+            },
+            inspect:async selected=>{
+              const check=()=>{if(!active())throw Error('Workspace closed or changed. No further analysis.');};
+              check();
+              const item=state.images.find(x=>x.id===selected.id);
+              if(!aiBulkEligible(item)||item.name!==selected.name||item.folder!==selected.folder||item.mime!==selected.mime||item.size!==selected.size||item.manifestRow!==selected.row)throw Error('Selected catalog item changed. Refresh and preview again.');
+              const status=await call('status');check();aiBulkBudget(status,1,plan.model);
+              if(bulkStop)throw Error('Stopped before sending another image.');
+              const record=await inspectDriveItem(item,check,plan.model,()=>bulkStop);
+              if(!record)throw Error('No persistent proposal was saved.');
+            }
+          });
+        },true);
+        if(outcome){
+          el('bstatus').textContent=outcome.saved+' / '+plan.items.length+' saved. '+(outcome.failed?'Stopped at '+outcome.failed.name+': '+outcome.failed.message:outcome.stopped?'Stopped by user or workspace change.':'Batch complete.')+' Preview again to continue; existing proposals are skipped.';
+        }else el('bstatus').textContent='Batch cancelled before analysis.';
+      }catch(e){el('bstatus').textContent=e.message;}
+      finally{
+        bulkPlan=null;bulkRunning=false;busy=false;
+        if(dlg.open&&active()){fillQueue();restoreAiControls();try{await call('status');}catch{}}
+        else{restoreAiControls();}
+      }
+    }
+    for(const n of ['bscope','bfilter','bsize'])el(n).addEventListener('input',bulkInvalidate);
+    el('bpreview').addEventListener('click',()=>void bulkPreview());
+    el('bstart').addEventListener('click',()=>void bulkStart());
+    el('bcancel').addEventListener('click',()=>{bulkStop=true;bulkControls();el('bstatus').textContent='Stopping after the current in-flight image. No new inference will start.';});
+    dlg.addEventListener('cancel',e=>{if(bulkRunning){e.preventDefault();bulkStop=true;bulkControls();}});
+    async function inspectDriveItem(item,check,expectedModel='',stopBeforeInference=()=>false){
+      const selected={id:item.id,name:item.name,mime:item.mime,size:item.size};
+      check();
           const url='https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(selected.id);
           const fields='?fields=id,name,mimeType,size,version,trashed&supportsAllDrives=true';
           let proposalCtx=null,proposalBefore=null,proposalNote=null,proposalRow=null,proposalFolder='';
@@ -12230,7 +12362,9 @@ async function nativeMediaPost(route,body,signal){
           check();
           const after=await googleGet(url+fields);check();
           if(after.id!==before.id||after.version!==before.version||after.name!==before.name||after.size!==before.size||after.mimeType!==before.mimeType||after.trashed===true)throw Error('Drive file changed; analysis cancelled.');
-          const result=await call(action,{Consent:true,Image:data});check();
+          if(stopBeforeInference())throw Error('Stopped before paid inference.');
+          const result=await call('inspect',{Consent:true,Image:data});check();
+          if(expectedModel&&result.model!==expectedModel)throw Error('Gemini model changed during the request; result not saved.');
           const final=await googleGet(url+fields);check();
           if(final.id!==before.id||final.version!==before.version||final.name!==before.name||final.size!==before.size||final.mimeType!==before.mimeType||final.trashed===true)throw Error('Drive file changed during analysis; result discarded.');
           const p=result.proposal;if(!p)throw Error('No validated proposal returned.');
@@ -12242,9 +12376,28 @@ async function nativeMediaPost(route,body,signal){
             const record=aiReviewNormalize({id:selected.id,row:proposalRow,original:selected.name,folder:proposalFolder,mime:selected.mime,size:selected.size,version:String(before.version),at:Date.now(),model:result.model,before:proposalBefore,note:proposalNote,filename:p.filename.slice(0,96-ext.length)+ext,description:p.description,tags:p.tags.join(', '),category:p.category});
             const indexed=state.images.find(x=>x.id===selected.id);
             if(!aiReviewMatches(record,indexed,final,currentRow,state.reviewEdits.get(selected.id)||null))throw Error('Source changed during analysis. Suggestions were not saved.');
-            aiReviewUpsert(proposalCtx,record);fillQueue(record.id);el('qstatus').textContent='New unverified AI proposal saved locally. No Drive or Sheet changes.';
-          }else el('qstatus').textContent='Preview only: no stable Manifest row. Reconcile the catalog first.';
+            aiReviewUpsert(proposalCtx,record);if(!bulkRunning)fillQueue(record.id);el('qstatus').textContent='New unverified AI proposal saved locally. No Drive or Sheet changes.';return record;
+          }else {el('qstatus').textContent='Preview only: no stable Manifest row. Reconcile the catalog first.';return null;}
 
+    }
+    async function run(action){
+      if(busy)return;busy=true;bulkInvalidate();bulkControls();
+      for(const n of [...qfields,'qexport','queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=true;
+      el('message').textContent='Working…';
+      try{
+        if(action==='save'){const key=el('key').value.trim();el('key').value='';await call(action,{Key:key,Model:el('model').value});}
+        else if(action==='forget'){if(!confirm('Remove the protected Gemini key? Usage history stays.'))return;await call(action);}
+        else if(action==='test'){if(!configured)throw Error('Save a Gemini API key first.');if(!confirm('Send a small paid text request to Google Gemini?'))return;await call(action,{Consent:true});}
+        else if(action==='inspect'){
+          if(!configured)throw Error('Save a Gemini API key first.');
+          const item=state.images.find(i=>i.id===el('drive').value);
+          if(!state.connected||!item||!eligible(item))throw Error('Choose an eligible Drive image first.');
+          const selected={id:item.id,name:item.name,mime:item.mime,size:item.size}, epoch=state.authEpoch, account=state.driveIdentity, sheet=state.config.sheetId, ticket=++requestEpoch;
+          const active=()=>dlg.open&&ticket===requestEpoch&&state.connected&&state.authEpoch===epoch&&state.driveIdentity===account&&state.config.sheetId===sheet&&el('drive').value===selected.id;
+          const check=()=>{if(!active())throw Error('Selection or account changed; discard result.');};
+          el('result').textContent='';el('meta').textContent='';
+          if(!confirm('Send a resized copy of "'+selected.name+'" to Gemini for paid analysis? No file or Sheet changes.'))return;
+          await aiInspectLock(()=>inspectDriveItem(item,check));
         }
         else if(action==='image'){
           if(!configured)throw Error('Save a Gemini API key first.');
@@ -12258,11 +12411,11 @@ async function nativeMediaPost(route,body,signal){
         }else await call(action);
         el('message').textContent=action==='save'?(configured?'AI key saved securely. Test Gemini connection next.':'Model saved. Enter an API key to connect.'):'Ready.';
       }catch(e){el('message').textContent=e.message; if(action==='test'||action==='image'||action==='inspect')try{await call('status')}catch{}}
-      finally{busy=false;for(const n of ['queue','save','forget','test','image','inspect','model','key','file','search','drive'])el(n).disabled=false;if(dlg.open){if(queueContext&&el('queue').value)for(const n of qfields)el(n).disabled=false;try{el('qexport').disabled=!queueContext||!aiReviewRead(queueContext).length;}catch{el('qexport').disabled=true;}}if(el('message').textContent==='Working…')el('message').textContent='Cancelled.';}
+      finally{busy=false;restoreAiControls();if(el('message').textContent==='Working…')el('message').textContent='Cancelled.';}
     }
-    btn.addEventListener('click',()=>{fillDrive();fillQueue();dlg.showModal();void run('status')});
+    btn.addEventListener('click',()=>{if(busy)return;fillDrive();fillQueue();dlg.showModal();void run('status')});
     el('close').addEventListener('click',()=>dlg.close());
-    dlg.addEventListener('close',()=>{requestEpoch++;clearQueue();el('key').value='';el('file').value='';el('result').textContent='';el('meta').textContent='';el('drive').value='';el('search').value='';});
+    dlg.addEventListener('close',()=>{requestEpoch++;bulkStop=true;bulkInvalidate();clearQueue();el('key').value='';el('file').value='';el('result').textContent='';el('meta').textContent='';el('drive').value='';el('search').value='';});
     for(const n of ['save','forget','test','image','inspect'])el(n).addEventListener('click',()=>void run(n));
   }
 
