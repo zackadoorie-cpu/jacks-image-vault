@@ -12498,6 +12498,51 @@ async function nativeMediaPost(route,body,signal){
     if(!['reviewed','source-reviewed'].includes(item.stage)||item.demo||item.newInDrive||!String(item.description||'').trim())return [];
     return collections.filter(c=>engine.smartMatch(item,c,{description:item.description,tags:item.tags,favorite:!!item.favorite}).matched).map(c=>({id:c.id,name:c.name,reasons:engine.smartMatch(item,c,{description:item.description,tags:item.tags,favorite:!!item.favorite}).reasons}));
   }
+  // Local-only review decisions. Exact evidence is retained; stale records never become approvals.
+  const SORT_DECISION_LIMIT=250,SORT_DECISION_BYTES=2000000,SORT_DECISION_BATCH=25;
+  function sortDecisionEvidence(row,rules,taxonomy,stamp){
+    if(!row||!['suggested','ambiguous'].includes(row.status))return null;
+    const source=taxonomy.find(f=>f.path===row.item.folder);
+    if(!source||!sortID(row.item.id))return null;
+    const item={};
+    for(const k of ['id','name','folder','description','tags','stage','manifestRow','mime','size','modifiedTime','category','newInDrive'])item[k]=row.item[k]??null;
+    const matches=row.matches.map(m=>({...m,folder:taxonomy.find(f=>f.id===m.id)||null}));
+    if(matches.some(m=>!m.folder||m.folder.rootId!==source.rootId))return null;
+    return JSON.stringify({item,source,matches,rules:rules.map(sortRule),stamp});
+  }
+  function sortDecisionParse(raw,ctx){
+    if(!ctx||!sortID(ctx.account)||!sortID(ctx.sheetId))throw Error('Verified workspace required.');
+    if(raw===null)return [];
+    if(typeof raw!=='string'||raw.length>SORT_DECISION_BYTES)throw Error('Decision storage exceeds limit; original preserved.');
+    let o;try{o=JSON.parse(raw)}catch{throw Error('Decision storage is damaged; original preserved.');}
+    if(!o||o.schema!==1||o.account!==ctx.account||o.sheetId!==ctx.sheetId||!Array.isArray(o.entries)||o.entries.length>SORT_DECISION_LIMIT)throw Error('Invalid decision workspace.');
+    const seen=new Set();
+    for(const d of o.entries){
+      if(!d||!sortID(d.id)||seen.has(d.id)||!['accepted','rejected'].includes(d.action)||typeof d.evidence!=='string'||typeof d.at!=='string'||!Number.isFinite(Date.parse(d.at)))throw Error('Invalid or duplicate decision.');
+      let e;try{e=JSON.parse(d.evidence)}catch{throw Error('Invalid decision evidence.');}
+      if(!e||e.item?.id!==d.id||!Array.isArray(e.matches)||!e.matches.length||!Array.isArray(e.rules)||!e.source||!e.stamp||
+        (d.action==='accepted'?!sortID(d.destination)||!e.matches.some(m=>m.id===d.destination):d.destination!==null))throw Error('Invalid decision destination or evidence.');
+      seen.add(d.id);
+    }
+    return o.entries;
+  }
+  function sortDecisionSerialize(entries,ctx){
+    const raw=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,entries});sortDecisionParse(raw,ctx);return raw;
+  }
+  function sortDecisionState(d,evidence){return !d?'undecided':evidence&&d.evidence===evidence?d.action:'stale';}
+  function sortDecisionRecord(row,rules,taxonomy,stamp,action,destination,at){
+    const evidence=sortDecisionEvidence(row,rules,taxonomy,stamp);
+    if(!evidence||!['accepted','rejected'].includes(action))throw Error('Only eligible recommendations can be reviewed.');
+    if(action==='accepted'){
+      if(!sortID(destination)||!row.matches.some(m=>m.id===destination))throw Error('Explicit matching destination required.');
+    }else destination=null;
+    return {id:row.item.id,action,destination,evidence,at};
+  }
+  function sortDecisionMerge(existing,records,ctx){
+    if(!records.length||records.length>SORT_DECISION_BATCH||new Set(records.map(d=>d.id)).size!==records.length)throw Error('Select 1–25 distinct recommendations.');
+    const ids=new Set(records.map(d=>d.id)),next=[...existing.filter(d=>!ids.has(d.id)),...records];
+    sortDecisionSerialize(next,ctx);return next;
+  }
   let aiApprovalClose=()=>{};
   let aiApprovalOpen=()=>{};
   let sortingCloseForAuth=()=>{};
@@ -12507,9 +12552,43 @@ async function nativeMediaPost(route,body,signal){
     const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='Intelligent Sorting';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog';dlg.setAttribute('aria-label','Intelligent Sorting Desk');dlg.style.width='min(1150px,94vw)';dlg.style.maxWidth='94vw';
     dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">ORGANIZE · LOCAL ONLY</p><h2>Intelligent Sorting Desk</h2></div><button class="icon-button" data-sort="close" type="button" aria-label="Close">×</button></div><p class="dialog-copy">Recommendations use reviewed catalog descriptions and tags, not unapproved AI drafts. No Gemini requests, moves, renames or Sheet changes. Folder mappings come from the last verified discovery; refresh Drive before relying on them.</p><p data-sort="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px"><div><h3>Folder rules</h3><label class="field-label">Existing destination<select class="field" data-sort="folder"></select></label><label class="field-label">Match field<select class="field" data-sort="field"><option value="both">Description or tags</option><option value="description">Description</option><option value="tags">Tags</option></select></label><label class="field-label">Match mode<select class="field" data-sort="mode"><option value="any">Any alias</option><option value="all">All aliases</option></select></label><label class="field-label">Aliases (one per line, max 8)<textarea class="field" data-sort="aliases" rows="5" maxlength="808" placeholder="Example: kitten&#10;cat"></textarea></label><div class="dialog-actions"><button class="btn primary" type="button" data-sort="save">Save local rule</button><button class="btn outline" type="button" data-sort="remove">Delete rule</button><button class="btn outline" type="button" data-sort="export">Export rules</button></div><p data-sort="inactive" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><p class="field-help">Whole words or phrases, no automatic defaults. A renamed or missing destination disables its old rule. Select the current path and explicitly save to rebind it.</p></div><div><h3>Taxonomy snapshot</h3><pre data-sort="taxonomy" style="max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><h3>Smart Collections integration</h3><p class="field-help">Choose a result to see matching existing collections using their own existing rule semantics. No membership or rules are modified here.</p><pre data-sort="collections" style="max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><button class="btn outline" data-sort="openCollections" type="button">Open Smart Collections</button></div></div><hr><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end"><label class="field-label">Result filter<select class="field" data-sort="filter"><option value="suggested">Suggested destinations</option><option value="ambiguous">Ambiguous</option><option value="unmatched">No matching rule</option><option value="current">Current folder matches</option><option value="ineligible">Not eligible</option><option value="all">All records</option></select></label><label class="field-label">Find name or folder<input class="field" data-sort="query" maxlength="150"></label><button class="btn primary" data-sort="scan" type="button">Run local preview</button></div><p data-sort="counts"></p><label class="field-label">Results<select class="field" data-sort="results" size="9" style="height:auto;width:100%"></select></label><div class="dialog-actions"><button class="btn outline" data-sort="prev" type="button">Previous 100</button><button class="btn outline" data-sort="next" type="button">Next 100</button></div><pre data-sort="detail" style="max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    const reviewPanel=document.createElement('section');
+    reviewPanel.innerHTML='<h3>Local review queue</h3><p class="field-help">Select up to 25 recommendations in the results list (Ctrl or Shift). For one ambiguous result, choose a matching destination. Accepting records an intention only; no Drive move or collection change occurs. Decisions become stale after changed evidence, rules or a refreshed discovery/catalog snapshot.</p><label class="field-label">Destination for single selection<select class="field" data-sort="decisionDestination"></select></label><div class="dialog-actions"><button class="btn primary" data-sort="accept" type="button">Accept selected locally</button><button class="btn outline" data-sort="reject" type="button">Reject selected locally</button></div><p data-sort="decisionCount"></p><label class="field-label">Saved decisions (including stale or missing records)<select class="field" data-sort="history" size="6" multiple style="height:auto;width:100%"></select></label><div class="dialog-actions"><button class="btn outline" data-sort="removeDecision" type="button">Remove selected decisions</button><button class="btn outline" data-sort="exportDecisions" type="button">Export decisions</button></div>';
+    dlg.append(reviewPanel);
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-sort="'+n+'"]');
-    let ctx=null,epoch=0,raw=null,rules=[],taxonomy=[],result=null,offset=0,busy=false;
+    el('results').multiple=true;
+    let ctx=null,epoch=0,raw=null,rules=[],taxonomy=[],result=null,offset=0,busy=false,decisionRaw=null,decisions=[],previewStamp='';
+    const decisionKey=()=> 'jack-vault-sorting-decisions-v1-'+ctx.account+'-'+ctx.sheetId;
+    const stamp=()=>JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt]);
+    const selected=()=>Array.from(el('results').selectedOptions).map(o=>result?.rows.find(r=>r.item.id===o.value)).filter(Boolean);
+    const reviewable=r=>r&&['suggested','ambiguous'].includes(r.status);
+    function freshRows(){
+      const map=new Map(),duplicates=new Set(),compiled=sortCompile(rules,taxonomy);
+      for(const i of approvedItems()){if(map.has(i.id))duplicates.add(i.id);map.set(i.id,i);}
+      for(const id of duplicates)map.delete(id);
+      return id=>{const item=map.get(id);return item?{item,...sortRecommend(item,compiled,taxonomy)}:null;};
+    }
+    function decisionLabel(d,row){return sortDecisionState(d,sortDecisionEvidence(row,rules,taxonomy,stamp()));}
+    function renderHistory(){
+      const fresh=freshRows();el('history').replaceChildren();
+      let stale=0;for(const d of decisions){const row=fresh(d.id),status=decisionLabel(d,row);
+        if(status==='stale')stale++;
+        let evidence;try{evidence=JSON.parse(d.evidence)}catch{}
+        const name=row?.item.name||evidence?.item?.name||d.id;
+        const dest=evidence?.matches?.find(m=>m.id===d.destination)?.path;
+        el('history').append(new Option(status+' · '+name+(dest?' → '+dest:''),d.id));
+      }
+      el('decisionCount').textContent=decisions.length+' / '+SORT_DECISION_LIMIT+' stored · '+stale+' stale · local intentions only';
+    }
+    function destinationEditor(){
+      const rows=selected();el('decisionDestination').replaceChildren(new Option('Choose a matching destination',''));
+      if(rows.length===1&&reviewable(rows[0])){
+        for(const m of rows[0].matches)el('decisionDestination').append(new Option(m.path,m.id));
+        if(rows[0].matches.length===1)el('decisionDestination').value=rows[0].matches[0].id;
+      }
+      controls();
+    }
     const key=()=> 'jack-vault-sorting-rules-v1-'+ctx.account+'-'+ctx.sheetId;
     const check=()=>{const c=aiReviewWorkspace();if(!dlg.open||!ctx||epoch!==state.authEpoch||c.account!==ctx.account||c.sheetId!==ctx.sheetId)throw Error('Workspace changed. Reopen Sorting Desk.');};
     function currentTaxonomy(){
@@ -12523,14 +12602,20 @@ async function nativeMediaPost(route,body,signal){
       el('save').disabled=!ready||!el('folder').value||!taxonomy.some(f=>f.id===el('folder').value);
       el('remove').disabled=!ready||!rules.some(r=>r.folderId===el('folder').value);
       el('prev').disabled=!ready||!result||offset===0;el('next').disabled=!ready||!result||offset+SORT_PREVIEW_LIMIT>=result.total;
+      const rows=selected(),valid=ready&&rows.length>0&&rows.length<=SORT_DECISION_BATCH&&rows.every(reviewable);
+      el('decisionDestination').disabled=!ready||rows.length!==1||!rows.every(reviewable);
+      el('accept').disabled=!valid||(rows.length===1?!el('decisionDestination').value:rows.some(r=>r.status!=='suggested'));
+      el('reject').disabled=!valid;
+      el('history').disabled=!ready;el('removeDecision').disabled=!ready||!el('history').selectedOptions.length;
+      el('exportDecisions').disabled=!ready||!decisions.length;
     }
-    function clearResults(){result=null;offset=0;el('results').replaceChildren();el('counts').textContent='';el('detail').textContent='';el('collections').textContent='';controls();}
+    function clearResults(){result=null;offset=0;previewStamp='';el('results').replaceChildren();el('decisionDestination').replaceChildren();el('counts').textContent='';el('detail').textContent='';el('collections').textContent='';controls();}
     function editor(){
       const r=rules.find(x=>x.folderId===el('folder').value);
       el('field').value=r?.field||'both';el('mode').value=r?.mode||'any';el('aliases').value=r?.aliases.join('\n')||'';controls();
     }
     function reload(preferred=''){
-      check();raw=localStorage.getItem(key());rules=sortParse(raw,ctx);taxonomy=currentTaxonomy();
+      check();raw=localStorage.getItem(key());rules=sortParse(raw,ctx);taxonomy=currentTaxonomy();decisionRaw=localStorage.getItem(decisionKey());decisions=sortDecisionParse(decisionRaw,ctx);
       el('folder').replaceChildren(new Option('Choose an existing folder',''));
       const counts=new Map();for(const i of state.images)if(!i.demo)counts.set(i.folder,(counts.get(i.folder)||0)+1);
       for(const f of taxonomy)el('folder').append(new Option(f.path+' · '+(counts.get(f.path)||0)+' media'+(rules.some(r=>r.folderId===f.id)?' · rule saved':''),f.id));
@@ -12540,29 +12625,32 @@ async function nativeMediaPost(route,body,signal){
       el('inactive').textContent=compiled.inactive.length?compiled.inactive.length+' disabled rules:\n'+compiled.inactive.map(r=>r.path).join('\n'):'';
       el('taxonomy').textContent=taxonomy.map(f=>f.path+' · '+(counts.get(f.path)||0)+' media').join('\n')||'No uniquely mapped non-root folders.';
       el('status').textContent=taxonomy.length+' mapped folders · '+rules.length+' / 40 local rules · Discovery '+state.lastDiscoveryAt+'. No cloud changes.';
-      editor();clearResults();
+      editor();clearResults();renderHistory();controls();
     }
     function approvedItems(){
       return state.images.filter(i=>!i.demo).map(i=>({...i,stage:reviewStage(i),description:effectiveDescription(i),tags:effectiveTags(i),favorite:state.favorites.has(i.id)}));
     }
     function scan(page=0){
       check();const currentRaw=localStorage.getItem(key());
-      if(currentRaw!==raw){reload(el('folder').value);throw Error('Rules changed in another window. Preview again.');}
+      if(currentRaw!==raw||localStorage.getItem(decisionKey())!==decisionRaw){reload(el('folder').value);throw Error('Rules or decisions changed in another window. Preview again.');}
       const current=currentTaxonomy();
       if(JSON.stringify(current)!==JSON.stringify(taxonomy)){reload(el('folder').value);throw Error('Folder mapping changed. Preview again.');}
-      offset=page;
+      offset=page;previewStamp=stamp();
       const items=approvedItems();result=sortScan(items,sortCompile(rules,taxonomy),taxonomy,{status:el('filter').value,query:el('query').value,offset});
       if(offset>=result.total&&offset){return scan(0);}
       el('results').replaceChildren();
-      for(const r of result.rows)el('results').append(new Option(r.item.name+' · '+r.status+(r.matches.length?' → '+r.matches.map(m=>m.path).join(' / '):''),r.item.id));
+      const byId=new Map(decisions.map(d=>[d.id,d]));
+      for(const r of result.rows){const d=byId.get(r.item.id),label=d?' · '+decisionLabel(d,r):'';
+        el('results').append(new Option(r.item.name+' · '+r.status+(r.matches.length?' → '+r.matches.map(m=>m.path).join(' / '):'')+label,r.item.id));}
+      renderHistory();
       el('counts').textContent=Object.entries(result.counts).map(([k,v])=>k+': '+v).join(' · ')+' | Showing '+(result.total?offset+1:0)+'–'+(offset+result.rows.length)+' of '+result.total;
       el('detail').textContent='';el('collections').textContent='';controls();
-      if(el('results').options.length){el('results').selectedIndex=0;showResult();}
+      if(el('results').options.length){el('results').selectedIndex=0;showResult();}destinationEditor();
     }
     function showResult(){
       check();const row=result?.rows.find(r=>r.item.id===el('results').value);
       if(!row)return;
-      if(localStorage.getItem(key())!==raw||JSON.stringify(currentTaxonomy())!==JSON.stringify(taxonomy)){reload();throw Error('Rules or folders changed. Preview again.');}
+      if(localStorage.getItem(key())!==raw||localStorage.getItem(decisionKey())!==decisionRaw||stamp()!==previewStamp||JSON.stringify(currentTaxonomy())!==JSON.stringify(taxonomy)){reload();throw Error('Rules, decisions or discovery changed. Preview again.');}
       const live=state.images.find(i=>i.id===row.item.id);
       const fresh=live?{...live,stage:reviewStage(live),description:effectiveDescription(live),tags:effectiveTags(live),favorite:state.favorites.has(live.id)}:null;
       if(!fresh||['name','folder','description','tags','stage','manifestRow','newInDrive','mime','size','category','favorite'].some(k=>fresh[k]!==row.item[k])){clearResults();throw Error('Catalog record changed. Run a fresh preview.');}
@@ -12591,9 +12679,39 @@ async function nativeMediaPost(route,body,signal){
         });
       }catch(e){el('status').textContent=e.message;}finally{busy=false;controls();}
     }
+    async function writeDecisions(action){
+      if(busy)return;busy=true;controls();
+      try{
+        check();if(!navigator.locks?.request)throw Error('Local locking required.');
+        const rows=selected(),removeIds=Array.from(el('history').selectedOptions).map(o=>o.value),dest=el('decisionDestination').value;
+        if(action==='remove'? !removeIds.length:!rows.length||rows.length>SORT_DECISION_BATCH||!rows.every(reviewable))throw Error('Select valid recommendations or saved decisions first.');
+        if(action==='accepted'&&rows.length>1&&rows.some(r=>r.status!=='suggested'))throw Error('Review ambiguous destinations one at a time.');
+        const lines=action==='remove'?removeIds.map(id=>decisions.find(d=>d.id===id)).filter(Boolean).map(d=>JSON.parse(d.evidence).item.name):rows.map(r=>r.item.name+(action==='accepted'?' → '+(r.matches.find(m=>m.id===(rows.length===1?dest:r.matches[0].id))?.path||'No destination'):''));
+        if(!confirm((action==='remove'?'Remove':action==='accepted'?'Accept locally':'Reject locally')+' '+lines.length+' decision(s)? No Drive or Sheet changes.\n\n'+lines.slice(0,25).join('\n')+(lines.length>25?'\n…':'')))return;
+        await navigator.locks.request('jack-vault-sort-rules-'+ctx.account+'-'+ctx.sheetId,{ifAvailable:true,mode:'exclusive'},async lock=>{
+          if(!lock)throw Error('Another window is editing this workspace.');
+          check();
+          if(localStorage.getItem(key())!==raw||localStorage.getItem(decisionKey())!==decisionRaw)throw Error('Workspace changed; reopen before editing.');
+          let next;
+          if(action==='remove')next=decisions.filter(d=>!removeIds.includes(d.id));
+          else{
+            if(stamp()!==previewStamp||JSON.stringify(currentTaxonomy())!==JSON.stringify(taxonomy))throw Error('Discovery or catalog refreshed. Run preview again.');
+            const fresh=freshRows(),at=new Date().toISOString(),records=rows.map(row=>{
+              const now=fresh(row.item.id),before=sortDecisionEvidence(row,rules,taxonomy,previewStamp),after=sortDecisionEvidence(now,rules,taxonomy,stamp());
+              if(!before||before!==after)throw Error('A selected recommendation changed. Nothing saved.');
+              return sortDecisionRecord(now,rules,taxonomy,stamp(),action,rows.length===1?dest:now.matches[0].id,at);
+            });
+            next=sortDecisionMerge(decisions,records,ctx);
+          }
+          const payload=sortDecisionSerialize(next,ctx);check();localStorage.setItem(decisionKey(),payload);
+          reload(el('folder').value);el('status').textContent='Local review decisions saved. Run preview again. No cloud changes.';
+        });
+      }catch(e){el('status').textContent=e.message;}finally{busy=false;controls();}
+    }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
     function clear(){
-      ctx=null;raw=null;rules=[];taxonomy=[];result=null;offset=0;
+      ctx=null;raw=null;rules=[];taxonomy=[];result=null;offset=0;decisionRaw=null;decisions=[];previewStamp='';
+      el('history').replaceChildren();el('decisionDestination').replaceChildren();el('decisionCount').textContent='';
       for(const n of ['folder','results'])el(n).replaceChildren();
       for(const n of ['status','counts','detail','collections','taxonomy','inactive'])el(n).textContent='';
       el('aliases').value='';el('query').value='';controls();
@@ -12607,7 +12725,13 @@ async function nativeMediaPost(route,body,signal){
     for(const n of ['filter','query'])el(n).addEventListener('input',clearResults);
     el('prev').addEventListener('click',()=>safe(()=>scan(Math.max(0,offset-SORT_PREVIEW_LIMIT))));
     el('next').addEventListener('click',()=>safe(()=>scan(offset+SORT_PREVIEW_LIMIT)));
-    el('results').addEventListener('change',()=>safe(showResult));
+    el('results').addEventListener('change',()=>safe(()=>{showResult();destinationEditor();}));
+    el('decisionDestination').addEventListener('change',controls);
+    el('history').addEventListener('change',controls);
+    el('accept').addEventListener('click',()=>void writeDecisions('accepted'));
+    el('reject').addEventListener('click',()=>void writeDecisions('rejected'));
+    el('removeDecision').addEventListener('click',()=>void writeDecisions('remove'));
+    el('exportDecisions').addEventListener('click',()=>safe(()=>{check();const payload=sortDecisionSerialize(sortDecisionParse(localStorage.getItem(decisionKey()),ctx),ctx);const u=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-sorting-decisions.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000); }));
     el('openCollections').addEventListener('click',()=>safe(()=>{check();dlg.close();displayPage('smart');render();}));
     el('export').addEventListener('click',()=>safe(()=>{check();const data=localStorage.getItem(key());const payload=sortSerialize(sortParse(data,ctx),ctx);const u=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-sorting-rules.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);}));
     controls();
