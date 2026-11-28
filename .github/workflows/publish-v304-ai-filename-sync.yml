@@ -1,0 +1,39 @@
+# One-time publisher for the verified AI filename sync.
+name: Publish v3.0.4 AI filename sync
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v304-ai-filename-sync.yml'
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'zackadoorie-cpu/jacks-image-vault' &&
+      startsWith(github.event.head_commit.message, 'release: v3.0.4 AI')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify merged PR, successful CI, and exact approved source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view v3.0.4 --repo "$REPO" >/dev/null 2>&1; then
+            echo "v3.0.4 already published."
+            exit 0
+          fi
+          if gh api "repos/$REPO/git/ref/tags/v3.0.4" >/dev/null 2>&1; then
+            exit 1
+          fi
+          gh pr view 138 --repo "$REPO" --json state,mergedAt --jq 'select(.state == "MERGED" and .mergedAt != null) | .mergedAt' | grep -q .
+          test "$(gh api "repos/$REPO/actions/runs/46146880155" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/46146880155" --jq .head_sha)" = 92c8df39ffcb59daf6606650b7405057192c7167
+          test "$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = d3b808594bac9f791a516bd302c75c4d7a440d40
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$REPO" --ref main -f version=3.0.4
