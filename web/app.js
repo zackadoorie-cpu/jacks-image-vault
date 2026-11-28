@@ -7557,7 +7557,7 @@
     state.filenameFilter='all';state.filenameQuery='';state.filenamePage=1;
     state.filenameDrafts.clear();state.filenameStaged.clear();
     state.filenameImportedQueue=[];state.filenameMessage='';
-    state.smartSelected.clear();state.smartPreview=null;state.smartUndoPreview=null;
+    aiSmartSelection=null;state.smartSelected.clear();state.smartPreview=null;state.smartUndoPreview=null;
     state.namingFilter='unresolved';state.namingQuery='';state.namingPage=1;
     state.renamePrepared=null;
   }
@@ -7712,7 +7712,18 @@
   }
   function smartQueueCandidatePlans(){
     const ctx=activityContext(),model=filenameReviewModel();
-    const candidates=smartRenameQueue.smartRenameBuild(model,state.images,
+    const ai=aiSmartSelection;
+    let candidates;
+    if(ai){
+      if(!ctx||state.smartSelected.size!==1||!state.smartSelected.has(ai.proposal.id)||ai.ctx.account!==ctx.account||ai.ctx.sheetId!==ctx.sheetId)
+        throw Error('AI filename selection changed. Clear and stage it again.');
+      const p=aiReviewRead(ctx).find(x=>x.id===ai.proposal.id);
+      if(JSON.stringify(p)!==JSON.stringify(ai.proposal))throw Error('AI proposal edited or deleted. Stage it again.');
+      if(smartJournalEntry(p.id))throw Error('This file already has a rename journal record. Use recovery or undo, not a new rename.');
+      const item=state.images.find(x=>x.id===p.id);
+      const parent=state.folderSources.find(x=>x.path===item?.folder&&!x.missing);
+      candidates=[aiRenameCandidate(p,item,parent,ctx,state.images)];
+    }else candidates=smartRenameQueue.smartRenameBuild(model,state.images,
       state.smartSelected,new Map(),state.folderSources,ctx||{});
     return candidates.map(entry=>{
       const plan=driveRename.driveRenamePlan({
@@ -7720,12 +7731,23 @@
         folder:entry.folder,mime:entry.mimeType,source:entry.source,
         eligible:true,newInDrive:false
       },entry.newName,{...ctx,folderId:entry.folderId});
-      return {entry,drivePlan:plan,reconcilePlan:{
+      return {entry,aiProposal:ai?ai.proposal:null,drivePlan:plan,reconcilePlan:{
         fileId:entry.fileId,parentId:entry.folderId,mimeType:entry.mimeType,
         oldName:entry.oldName,newName:entry.newName,manifestRow:entry.manifestRow,
         indexRow:entry.indexRow,account:ctx.account,sheetId:ctx.sheetId
       }};
     });
+  }
+  async function aiRenameRecheck(prepared,live,sheetToken,ctx,epoch){
+    const p=prepared.aiProposal;if(!p)return;
+    if(!smartSession(ctx,epoch)||!aiSmartSelection||
+       JSON.stringify(aiSmartSelection.proposal)!==JSON.stringify(p)||
+       JSON.stringify(aiReviewRead(ctx).find(x=>x.id===p.id))!==JSON.stringify(p))
+      throw Error('The approved AI proposal or account changed. No rename permitted.');
+    const row=await sheetWriteReadRow(p.row,sheetToken);
+    if(!smartSession(ctx,epoch)||JSON.stringify(aiReviewRead(ctx).find(x=>x.id===p.id))!==JSON.stringify(p)||
+       !aiRenameBaseline(p,state.images.find(x=>x.id===p.id),live,row))
+      throw Error('The inspected Drive version or Manifest metadata changed. Re-inspect before renaming.');
   }
   function smartJournalEntry(id){
     return state.smartJournal?.entries.find(x=>x.fileId===id);
@@ -7812,7 +7834,7 @@
     $('smartQueueSearch').disabled=!connected;
     $('smartQueueFilter').value=model.filter;
     $('smartQueueFilter').disabled=!connected;
-    $('smartSelect25').disabled=!connected||state.smartBusy||state.renameBusy||
+    $('smartSelect25').disabled=!!aiSmartSelection||!connected||state.smartBusy||state.renameBusy||
       state.sheetWriteBusy||filteredReady.length===0;
     $('smartClearSelected').disabled=state.smartBusy||!state.smartSelected.size;
     $('smartPreviewSelected').disabled=!connected||state.smartBusy||state.renameBusy||
@@ -7823,7 +7845,7 @@
     $('smartQueuePage').textContent=connected?
       model.page+' / '+model.pages+' · '+model.total+' match(es) · '+
       state.smartSelected.size+' selected':'—';
-    $('smartQueueStatus').textContent=state.smartMessage||
+    $('smartQueueStatus').textContent=state.smartMessage||(aiSmartSelection?'AI filename selected: '+aiSmartSelection.proposal.original+' → '+aiSmartSelection.proposal.filename+'. Preview and approve one name only.':'')||
       (connected?counts.total+' Manifest R proposals · '+counts.ready+
         ' ready for verified preview · '+counts.sheetRecorded+
         ' already recorded in Sheet · '+blocked+' need attention. '+
@@ -7852,7 +7874,7 @@
           ' · '+escape(row.fileId)+'</p>'+
           '<p class="naming-reason">'+escape(row.reason+evidence)+'</p>'+
           (ready?'<label><input type="checkbox" data-smart-select="'+escape(row.fileId)+'" '+
-          (checked?'checked ':'')+(connected&&!state.smartBusy?'':'disabled ')+
+          (checked?'checked ':'')+(connected&&!state.smartBusy&&!aiSmartSelection?'':'disabled ')+
           'aria-label="Select '+escape(row.name)+' for verified preview"> Select for preview</label>':'')+
           '</div></article>';
       }).join(''):
@@ -7869,7 +7891,7 @@
         escapeHTML(x.drivePlan.oldName)+' → '+escapeHTML(x.drivePlan.newName)+
         '</strong><p>Manifest AD'+x.drivePlan.manifestRow+
         ' · Drive version '+escapeHTML(x.version)+
-        ' · '+escapeHTML(x.drivePlan.fileId)+'</p></div></article>').join('');
+        ' · '+escapeHTML(x.drivePlan.fileId)+(x.aiProposal?' · AI suggestion, owner-attested':'')+'</p></div></article>').join('');
     }
     smartQueueRenderProgress();
     // Reuse the existing authenticated, bounded thumbnail pipeline.
@@ -7890,7 +7912,7 @@
     const ctx=activityContext(),epoch=state.authEpoch;
     if(!ctx||!state.smartJournal||state.smartJournalError)return;
     state.smartPreview=null;state.smartUndoPreview=null;state.smartBusy=true;
-    state.smartMessage='Validating selected Manifest R proposals…';
+    state.smartMessage=aiSmartSelection?'Validating one owner-attested AI filename…':'Validating selected Manifest R proposals…';
     renderSmartQueue();
     try{
       const plans=smartQueueCandidatePlans();
@@ -7898,7 +7920,7 @@
         throw new Error('A selected file already has a progress history; inspect it before reapplying.');
       const items=[],folderListings=new Map();
       for(let i=0;i<plans.length;i++){
-        const {drivePlan,reconcilePlan,entry}=plans[i];
+        const {drivePlan,reconcilePlan,entry,aiProposal}=plans[i];
         if(!smartSession(ctx,epoch))throw new Error('Account or screen changed during read-only preview.');
         state.smartMessage='Read-only verification '+(i+1)+' of '+plans.length+': '+drivePlan.oldName;
         renderSmartQueue();
@@ -7916,7 +7938,9 @@
         const sc=filenameReconcile.reconcileSheetCheck(reconcilePlan,sheet);
         if(!dc.ok)throw new Error(drivePlan.oldName+': '+dc.reason);
         if(!sc.ok)throw new Error(drivePlan.oldName+': '+sc.reason);
-        items.push({entry,drivePlan,reconcilePlan,version:dc.version,sheet});
+        const prepared={entry,drivePlan,reconcilePlan,version:dc.version,sheet,aiProposal};
+        await aiRenameRecheck(prepared,live,state.accessToken,ctx,epoch);
+        items.push(prepared);
       }
       if(!smartSession(ctx,epoch))throw new Error('Account changed during preview.');
       state.smartPreview={entries:items,ctx,epoch,selection:[...state.smartSelected]};
@@ -8029,7 +8053,8 @@
     if(smartJournalEntry(entry.fileId)?.status!=='ready')
       throw new Error('This file was already submitted or its progress is uncertain.');
     // Authoritative checks run again immediately before EACH separate PATCH.
-    await smartCheckLiveRename(prepared,driveToken,{sheetToken,originalSheet:sheet});
+    const checked=await smartCheckLiveRename(prepared,driveToken,{sheetToken,originalSheet:sheet});
+    await aiRenameRecheck(prepared,checked.drive,sheetToken,ctx,epoch);
     if(!smartSession(ctx,epoch))throw new Error('Account changed after live verification.');
     let submitted=false,verified=false;
     try{
@@ -8057,6 +8082,7 @@
       }
       state.filenameStaged.delete(entry.fileId);
       state.smartSelected.delete(entry.fileId);
+      if(prepared.aiProposal)aiSmartSelection=null;
       state.filenameImportedQueue=state.filenameImportedQueue.filter(x=>x.fileId!==entry.fileId);
       buildFolderIndex();
       await smartSyncSheet(entry,reconcilePlan,sheetToken,tabIds,readback.version,{baseline:sheet});
@@ -8531,7 +8557,7 @@
   }
   async function driveRenameLiveFile(id,token){
     if(!driveRename.driveRenameID(id))throw new Error('Invalid Drive file ID.');
-    const query=new URLSearchParams({fields:'id,name,mimeType,parents,trashed,version,capabilities(canRename)',
+    const query=new URLSearchParams({fields:'id,name,mimeType,size,parents,trashed,version,capabilities(canRename)',
       supportsAllDrives:'true'});
     return driveRenameFetch('https://www.googleapis.com/drive/v3/files/'+
       encodeURIComponent(id)+'?'+query,token);
@@ -11350,6 +11376,7 @@ async function nativeMediaPost(route,body,signal){
     };
     $('smartSelect25').onclick=()=>{
       if(state.smartBusy||state.renameBusy||state.sheetWriteBusy)return;
+      if(aiSmartSelection)return;
       state.smartSelected=new Set(namingCompletion.namingCompletionSelect(namingCompletionModel()));
       state.smartPreview=null;state.smartUndoPreview=null;
       state.smartMessage=state.smartSelected.size+
@@ -11358,7 +11385,7 @@ async function nativeMediaPost(route,body,signal){
     };
     $('smartClearSelected').onclick=()=>{
       if(state.smartBusy)return;
-      state.smartSelected.clear();state.smartPreview=null;state.smartUndoPreview=null;
+      aiSmartSelection=null;state.smartSelected.clear();state.smartPreview=null;state.smartUndoPreview=null;
       state.smartMessage='Selection cleared. The private progress and undo journal was retained.';
       renderSmartQueue();
     };
@@ -11369,7 +11396,7 @@ async function nativeMediaPost(route,body,signal){
     };
     $('smartQueueList').onchange=event=>{
       const input=event.target.closest('input[data-smart-select]');
-      if(!input||state.smartBusy)return;
+      if(!input||state.smartBusy||aiSmartSelection)return;
       const id=input.dataset.smartSelect;
       if(input.checked){
         if(state.smartSelected.size>=smartRenameQueue.SMART_RENAME_LIMIT){
@@ -11975,6 +12002,29 @@ async function nativeMediaPost(route,body,signal){
     if(!n||!note)return !n&&!note;
     return ['description','tags','status','updatedAt'].every(k=>n[k]===note[k]);
   }
+  // AI names enter Smart Rename as a separate, explicitly attested source.
+  let aiSmartSelection=null;
+  function aiRenameCandidate(p,item,parent,ctx,items){
+    p=aiReviewNormalize(p);
+    if(!ctx||!aiReviewID(ctx.account)||!aiReviewID(ctx.sheetId)||!item||item.demo||item.newInDrive||
+       item.id!==p.id||item.name!==p.original||item.folder!==p.folder||item.mime!==p.mime||item.size!==p.size||
+       item.manifestRow!==p.row||!aiReviewRow(item.indexRow)||!parent||parent.missing||parent.path!==p.folder||!aiReviewID(parent.id)||
+       item.manifestOriginalName!==p.original||(item.manifestCurrentName&&item.manifestCurrentName!==p.original)||
+       !smartRenameQueue.smartRenameValidName(p.original))
+      throw Error('AI filename requires unchanged indexed original, exact Drive parent and stable Manifest/Search Index rows.');
+    const check=filenameReview.filenameReviewValidName(p.filename,p.original);
+    if(!check.ok)throw Error(check.reason);
+    const key=s=>String(s||'').normalize('NFKC').toLocaleLowerCase('en-US');
+    if(items.some(x=>x.id!==p.id&&key(x.folder)===key(p.folder)&&key(x.name)===key(p.filename)))
+      throw Error('A loaded file already has the proposed name in this folder.');
+    return {fileId:p.id,oldName:p.original,newName:p.filename,folder:p.folder,folderId:parent.id,mimeType:p.mime,
+      manifestRow:p.row,indexRow:item.indexRow,account:ctx.account,sheetId:ctx.sheetId,source:'Gemini suggestion · owner-attested'};
+  }
+  function aiRenameBaseline(p,item,live,row){
+    // Metadata review is independent of naming. Local note edits are allowed;
+    // the exact Drive version and inspected Manifest baseline are not.
+    return aiReviewMatches(p,item,live,row,p.note);
+  }
   function aiReviewWorkspace(){
     const ctx=state.connected?activityContext():null;
     if(!ctx||!aiReviewID(ctx.account)||!aiReviewID(ctx.sheetId))throw Error('Connect the verified Drive account and inventory first.');
@@ -12001,15 +12051,15 @@ async function nativeMediaPost(route,body,signal){
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
     const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='✧ AI Studio';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog settings-dialog';dlg.setAttribute('aria-label','AI Studio');
-    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">OPTIONAL · GEMINI</p><h2>AI Studio</h2></div><button type="button" class="icon-button" data-ai="close" aria-label="Close">×</button></div><p data-ai="engine" class="field-help" role="status"></p><p class="dialog-copy">Cloud analysis is optional. The Windows app encrypts your API key. AI suggestions are private drafts. Drive and Sheet writes still require your separate existing approvals.</p><label class="field-label">Gemini API key<input data-ai="key" class="field" type="password" autocomplete="off" placeholder="Paste AQ. authorization key or legacy key"></label><label class="field-label">Model<select data-ai="model" class="field"><option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select></label><div class="dialog-actions"><button type="button" class="btn outline" data-ai="forget">Forget key</button><button type="button" class="btn primary" data-ai="save">Save AI settings</button></div><p data-ai="message" role="status" aria-live="polite" style="overflow-wrap:anywhere"></p><p data-ai="budget" role="status"></p><p class="field-help">Estimated standard API costs, UTC calendar month. $8 app-only limit; not a Google billing limit. Unknown charges retain their reservation.</p><div class="preference-section"><button type="button" class="btn outline" data-ai="test">Test Gemini connection (paid request)</button><label class="field-label">Local image test (JPEG or PNG, resized locally)<input type="file" data-ai="file" accept="image/jpeg,image/png" class="field"></label><button type="button" class="btn outline" data-ai="image">Analyze selected image</button><hr><label class="field-label">Find a catalog image<input data-ai="search" type="search" class="field" placeholder="Filter by filename or folder"></label><label class="field-label">Choose a Drive image<select data-ai="drive" class="field"></select></label><p class="field-help">Only JPEG, PNG and WebP still images up to 20 MiB. Choose an exact file; a resized copy is sent only after approval. Suggestions do not change your library.</p><button type="button" class="btn outline" data-ai="inspect">Inspect Drive image</button><p data-ai="meta" role="status"></p><pre data-ai="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><details open><summary>AI proposal inbox · local only</summary><p class="field-help">Drive inspections with a stable Manifest row are saved here. Local file tests are not added. Filename and category are draft-only in this stage.</p><label class="field-label">Saved proposal<select class="field" data-ai="queue"></select></label><p data-ai="baseline" class="field-help" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ai="qname" maxlength="96"></label><label class="field-label">Description<textarea class="field" data-ai="qdesc" maxlength="2000" rows="4"></textarea></label><label class="field-label">Tags<input class="field" data-ai="qtags" maxlength="400"></label><label class="field-label">Category<select class="field" data-ai="qcat"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><div class="dialog-actions"><button class="btn outline" type="button" data-ai="qsave">Save proposal edits</button><button class="btn outline" type="button" data-ai="qdelete">Delete proposal</button><button class="btn outline" type="button" data-ai="qexport">Export proposals</button></div><label><input type="checkbox" data-ai="usedesc" checked> Use proposed description</label><label><input type="checkbox" data-ai="usetags" checked> Use proposed tags</label><button class="btn primary" type="button" data-ai="handoff">Open in human review editor</button><p class="field-help">Rechecks Drive version, exact Manifest cells and local review before opening. Nothing is saved as reviewed until you inspect and approve in the existing editor. Then use Sheet Approvals to synchronize.</p><p data-ai="qstatus" role="status" style="overflow-wrap:anywhere"></p></details><details><summary>Recent estimated usage</summary><pre data-ai="history" style="white-space:pre-wrap"></pre></details></div>';
+    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">OPTIONAL · GEMINI</p><h2>AI Studio</h2></div><button type="button" class="icon-button" data-ai="close" aria-label="Close">×</button></div><p data-ai="engine" class="field-help" role="status"></p><p class="dialog-copy">Cloud analysis is optional. The Windows app encrypts your API key. AI suggestions are private drafts. Drive and Sheet writes still require your separate existing approvals.</p><label class="field-label">Gemini API key<input data-ai="key" class="field" type="password" autocomplete="off" placeholder="Paste AQ. authorization key or legacy key"></label><label class="field-label">Model<select data-ai="model" class="field"><option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select></label><div class="dialog-actions"><button type="button" class="btn outline" data-ai="forget">Forget key</button><button type="button" class="btn primary" data-ai="save">Save AI settings</button></div><p data-ai="message" role="status" aria-live="polite" style="overflow-wrap:anywhere"></p><p data-ai="budget" role="status"></p><p class="field-help">Estimated standard API costs, UTC calendar month. $8 app-only limit; not a Google billing limit. Unknown charges retain their reservation.</p><div class="preference-section"><button type="button" class="btn outline" data-ai="test">Test Gemini connection (paid request)</button><label class="field-label">Local image test (JPEG or PNG, resized locally)<input type="file" data-ai="file" accept="image/jpeg,image/png" class="field"></label><button type="button" class="btn outline" data-ai="image">Analyze selected image</button><hr><label class="field-label">Find a catalog image<input data-ai="search" type="search" class="field" placeholder="Filter by filename or folder"></label><label class="field-label">Choose a Drive image<select data-ai="drive" class="field"></select></label><p class="field-help">Only JPEG, PNG and WebP still images up to 20 MiB. Choose an exact file; a resized copy is sent only after approval. Suggestions do not change your library.</p><button type="button" class="btn outline" data-ai="inspect">Inspect Drive image</button><p data-ai="meta" role="status"></p><pre data-ai="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><details open><summary>AI proposal inbox · local only</summary><p class="field-help">Drive inspections with a stable Manifest row are saved here. Local file tests are not added. Category remains a local draft. Filenames can enter a separate one-file approval workflow.</p><label class="field-label">Saved proposal<select class="field" data-ai="queue"></select></label><p data-ai="baseline" class="field-help" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ai="qname" maxlength="96"></label><label class="field-label">Description<textarea class="field" data-ai="qdesc" maxlength="2000" rows="4"></textarea></label><label class="field-label">Tags<input class="field" data-ai="qtags" maxlength="400"></label><label class="field-label">Category<select class="field" data-ai="qcat"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><div class="dialog-actions"><button class="btn outline" type="button" data-ai="qsave">Save proposal edits</button><button class="btn outline" type="button" data-ai="qdelete">Delete proposal</button><button class="btn outline" type="button" data-ai="qexport">Export proposals</button></div><label><input type="checkbox" data-ai="usedesc" checked> Use proposed description</label><label><input type="checkbox" data-ai="usetags" checked> Use proposed tags</label><button class="btn primary" type="button" data-ai="handoff">Open in human review editor</button><div class="dialog-actions"><a data-ai="qoriginal" class="btn outline" target="_blank" rel="noopener noreferrer" hidden>Inspect original in Drive</a><button class="btn outline" type="button" data-ai="qrename">Prepare AI filename rename &amp; sync</button></div><p class="field-help">Inspect the original yourself before preparing a rename. Only one filename is staged, with separate Drive and Sheet consent, final approval, read-back and recovery. Manifest R is not changed.</p><p class="field-help">Rechecks Drive version, exact Manifest cells and local review before opening. Nothing is saved as reviewed until you inspect and approve in the existing editor. Then use Sheet Approvals to synchronize.</p><p data-ai="qstatus" role="status" style="overflow-wrap:anywhere"></p></details><details><summary>Recent estimated usage</summary><pre data-ai="history" style="white-space:pre-wrap"></pre></details></div>';
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-ai="'+n+'"]');
     let nonce='', busy=false, configured=false, requestEpoch=0;
     const eligible=i=>!i.demo&&['image/jpeg','image/png','image/webp'].includes(i.mime)&&Number.isSafeInteger(i.size)&&i.size>0&&i.size<=20*1024*1024;
-    const qfields=['qname','qdesc','qtags','qcat','usedesc','usetags','qsave','qdelete','handoff'];
+    const qfields=['qname','qdesc','qtags','qcat','usedesc','usetags','qsave','qdelete','handoff','qrename'];
     let queueContext=null;
     function clearQueue(){
-      queueContext=null;el('queue').replaceChildren(new Option('No proposal selected',''));
+      queueContext=null;el('qoriginal').hidden=true;el('qoriginal').removeAttribute('href');el('queue').replaceChildren(new Option('No proposal selected',''));
       el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
       el('usedesc').checked=true;el('usetags').checked=true;
       for(const n of qfields)el(n).disabled=true;el('qexport').disabled=true;el('qstatus').textContent='';
@@ -12033,11 +12083,12 @@ async function nativeMediaPost(route,body,signal){
       return {ctx,p};
     }
     function loadQueueSelection(){
-      el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
+      el('qoriginal').hidden=true;el('qoriginal').removeAttribute('href');el('baseline').textContent='';el('qname').value='';el('qdesc').value='';el('qtags').value='';el('qcat').value='other';
       for(const n of qfields)el(n).disabled=true;
       if(!el('queue').value)return;
       try{
         const {p}=selectedProposal();
+        el('qoriginal').href='https://drive.google.com/open?id='+encodeURIComponent(p.id);el('qoriginal').hidden=false;
         el('baseline').textContent='Original: '+p.original+'\nFolder: '+p.folder+'\nDrive version: '+p.version+' · Manifest row '+p.row+'\nCurrent Sheet review: '+p.before.review+'\nExisting description: '+(p.note?.description??p.before.description)+'\nExisting tags: '+(p.note?.tags??p.before.tags)+(p.note?' \nExisting personal review: '+p.note.status:'');
         el('qname').value=p.filename;el('qdesc').value=p.description;el('qtags').value=p.tags;el('qcat').value=p.category;
         el('usedesc').checked=true;el('usetags').checked=true;
@@ -12063,6 +12114,22 @@ async function nativeMediaPost(route,body,signal){
         }
         const edited=editedProposal(p);
         if(action==='qsave'){aiReviewUpsert(ctx,edited,true);fillQueue(p.id);el('qstatus').textContent='Proposal edits saved locally.';return;}
+        if(action==='qrename'){
+          if(state.smartBusy||state.renameBusy||state.sheetWriteBusy||state.smartSelected.size||state.filenameStaged.size||state.smartPreview||state.renamePrepared||state.smartJournalError||!state.smartJournal)
+            throw Error('Finish or clear existing rename selections and verify private progress before staging an AI filename.');
+          if(smartJournalEntry(p.id))throw Error('This file already has a rename journal record. Use recovery or undo.');
+          const item=state.images.find(x=>x.id===p.id);
+          const parent=state.folderSources.find(x=>x.path===item?.folder&&!x.missing);
+          const candidate=aiRenameCandidate(edited,item,parent,ctx,state.images);
+          if(!confirm('I personally inspected the original image and approve preparing this filename only: "'+candidate.oldName+'" → "'+candidate.newName+'". No write yet. The next screen verifies Drive and Sheet identities before separate consent.'))return;
+          const active=()=>dlg.open&&ticket===requestEpoch&&epoch===state.authEpoch&&state.connected&&state.driveIdentity===ctx.account&&state.config.sheetId===ctx.sheetId&&el('queue').value===p.id;
+          if(!active()||JSON.stringify(aiReviewRead(ctx).find(x=>x.id===p.id))!==JSON.stringify(p))throw Error('Proposal or workspace changed.');
+          aiReviewUpsert(ctx,edited,true);
+          aiSmartSelection={proposal:edited,ctx};
+          state.smartSelected=new Set([p.id]);state.smartPreview=null;state.smartUndoPreview=null;
+          state.smartMessage='One owner-attested AI filename staged. Read-only preview is required. No remote changes.';
+          dlg.close();displayPage('filename-review');renderFilenameReview();return;
+        }
         const useDescription=el('usedesc').checked,useTags=el('usetags').checked;
         if(!useDescription&&!useTags)throw Error('Select description or tags to bring into the human editor.');
         const active=()=>dlg.open&&ticket===requestEpoch&&epoch===state.authEpoch&&state.connected&&state.driveIdentity===ctx.account&&state.config.sheetId===ctx.sheetId&&el('queue').value===p.id;
@@ -12090,8 +12157,8 @@ async function nativeMediaPost(route,body,signal){
       }
     }
     el('queue').addEventListener('change',loadQueueSelection);
-    for(const n of ['qsave','qdelete','qexport','handoff'])el(n).addEventListener('click',()=>void queueAction(n));
-    aiCloseForAuth=()=>{requestEpoch++;if(dlg.open)dlg.close();clearQueue();el('result').textContent='';el('meta').textContent='';};
+    for(const n of ['qsave','qdelete','qexport','handoff','qrename'])el(n).addEventListener('click',()=>void queueAction(n));
+    aiCloseForAuth=()=>{aiSmartSelection=null;requestEpoch++;if(dlg.open)dlg.close();clearQueue();el('result').textContent='';el('meta').textContent='';};
     function fillDrive(){
       const prev=el('drive').value, query=el('search').value.trim().toLowerCase();
       el('drive').replaceChildren(new Option('Select an image…',''));
