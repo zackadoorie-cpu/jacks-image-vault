@@ -221,7 +221,7 @@ function historyText(entries,ctx){
 }
 function archiveObservation(storage,ctx,expected,seen,at,guard){
  const key=storageKey(ctx),hk=historyKey(ctx),j=journalParse(expected,ctx);
- if(!j||!seen||!['observed-before','observed-after'].includes(seen.status))throw Error('Only matching original or final states may be archived.');
+ if(!j||!seen||seen.status!=='observed-after')throw Error('Only a matching final state may be archived; unresolved original or mixed states remain blocked.');
  if(seen.status==='observed-before'&&j.phase!=='drive-submitting')throw Error('Previously verified move cannot be archived as original.');
  if(seen.status==='observed-after'&&j.driveVersion!==null&&seen.version!==j.driveVersion)throw Error('Drive version changed.');
  guard();if(storage.getItem(key)!==expected)throw Error('Active move journal changed.');
