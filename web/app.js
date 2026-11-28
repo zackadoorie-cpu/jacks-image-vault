@@ -12543,6 +12543,37 @@ async function nativeMediaPost(route,body,signal){
     const ids=new Set(records.map(d=>d.id)),next=[...existing.filter(d=>!ids.has(d.id)),...records];
     sortDecisionSerialize(next,ctx);return next;
   }
+  // Smart Collections are dynamic substring rules, NOT a copy of accepted sorting decisions.
+  function sortSmartDraft(rule,name,engine,collections,now){
+    const r=sortRule(rule);
+    name=String(name??'').trim();
+    if(!name||name.length>80||/[\u0000-\u001f\u007f]/.test(name))throw Error('Enter a collection name (1–80 characters).');
+    if(collections.length>=engine.SMART_COLLECTION_LIMIT)throw Error('Smart Collection limit reached.');
+    if([...engine.SMART_BUILTINS,...collections].some(c=>engine.smartText(c.name)===engine.smartText(name)))throw Error('Collection name already exists.');
+    if(r.field==='both'&&r.mode==='all'&&r.aliases.length>1)throw Error('This rule needs nested AND/OR logic. Use the Smart Collections editor or choose a single field.');
+    const fields=r.field==='both'?['description','tags']:[r.field];
+    const rules=r.aliases.flatMap(value=>fields.map(field=>({field,value})));
+    if(rules.length>engine.SMART_RULE_LIMIT)throw Error('Converted collection exceeds eight rules. Shorten the aliases or choose a single field.');
+    let suffix=1,id='c'+now+'_'+suffix;
+    while(collections.some(c=>c.id===id))id='c'+now+'_'+(++suffix);
+    const draft=engine.smartValidateCollection({id,name,mode:r.field==='both'?'any':r.mode,rules,createdAt:now,updatedAt:now});
+    if(!draft)throw Error('Invalid Smart Collection draft.');
+    return draft;
+  }
+  function sortSmartPreview(items,draft,engine){
+    const members=engine.smartMembers(items,draft,i=>({description:i.description,tags:i.tags,favorite:!!i.favorite}));
+    const byId=new Map(),duplicates=new Set();
+    for(const i of items){if(byId.has(i.id))duplicates.add(i.id);byId.set(i.id,i);}
+    if(members.some(m=>duplicates.has(m.id)))throw Error('Duplicate matching catalog IDs; refresh before creating collection.');
+    const rows=members.map(m=>({id:m.id,name:m.item.name,folder:m.item.folder,stage:m.item.stage,
+      description:m.item.description,tags:m.item.tags})).sort((a,b)=>a.id.localeCompare(b.id));
+    return {count:rows.length,unreviewed:rows.filter(i=>!['reviewed','source-reviewed'].includes(i.stage)).length,
+      sample:rows.slice(0,25),evidence:JSON.stringify(rows)};
+  }
+  function sortSaveSmartDraft(next){
+    // Existing validated local-only collection storage; no Drive/Sheet grants.
+    saveSmartCollections(next);
+  }
   let aiApprovalClose=()=>{};
   let aiApprovalOpen=()=>{};
   let sortingCloseForAuth=()=>{};
@@ -12555,11 +12586,56 @@ async function nativeMediaPost(route,body,signal){
     const reviewPanel=document.createElement('section');
     reviewPanel.innerHTML='<h3>Local review queue</h3><p class="field-help">Select up to 25 recommendations in the results list (Ctrl or Shift). For one ambiguous result, choose a matching destination. Accepting records an intention only; no Drive move or collection change occurs. Decisions become stale after changed evidence, rules or a refreshed discovery/catalog snapshot.</p><label class="field-label">Destination for single selection<select class="field" data-sort="decisionDestination"></select></label><div class="dialog-actions"><button class="btn primary" data-sort="accept" type="button">Accept selected locally</button><button class="btn outline" data-sort="reject" type="button">Reject selected locally</button></div><p data-sort="decisionCount"></p><label class="field-label">Saved decisions (including stale or missing records)<select class="field" data-sort="history" size="6" multiple style="height:auto;width:100%"></select></label><div class="dialog-actions"><button class="btn outline" data-sort="removeDecision" type="button">Remove selected decisions</button><button class="btn outline" data-sort="exportDecisions" type="button">Export decisions</button></div>';
     dlg.append(reviewPanel);
+    const collectionPanel=document.createElement('section');
+    collectionPanel.innerHTML='<h3>Create a dynamic Smart Collection</h3><p class="field-help">Convert the selected saved folder rule into an optional virtual collection. Unlike sorting, Smart Collections use substring matching across the catalog, may include unreviewed records and may overlap folders and roots. This is not an accepted-files-only album. Preview membership before saving.</p><label class="field-label">New collection name<input class="field" data-sort="smartName" maxlength="80"></label><div class="dialog-actions"><button type="button" class="btn outline" data-sort="smartPreview">Preview collection</button><button type="button" class="btn primary" data-sort="smartSave">Create previewed collection</button></div><pre data-sort="smartPreviewText" style="max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    dlg.append(collectionPanel);
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-sort="'+n+'"]');
     el('results').multiple=true;
     let ctx=null,epoch=0,raw=null,rules=[],taxonomy=[],result=null,offset=0,busy=false,decisionRaw=null,decisions=[],previewStamp='';
+    let smartPlan=null;
     const decisionKey=()=> 'jack-vault-sorting-decisions-v1-'+ctx.account+'-'+ctx.sheetId;
+    function clearSmartPlan(){smartPlan=null;el('smartPreviewText').textContent='';controls();}
+    function smartBaseline(){
+      check();const k=smartStorageKey();
+      if(!k||!state.smartStorageHealthy)throw Error('Smart Collections storage needs recovery.');
+      const raw=localStorage.getItem(k),collections=raw===null?[]:smartEngine.smartParseBackup(raw);
+      if(smartEngine.smartExportBackup(collections)!==smartEngine.smartExportBackup(state.smartCollections))throw Error('Smart Collections changed in another window. Reconnect or reload before creating.');
+      return {k,raw,collections};
+    }
+    function smartInputs(){
+      check();
+      if(localStorage.getItem(key())!==raw||JSON.stringify(currentTaxonomy())!==JSON.stringify(taxonomy))throw Error('Sorting rules or folders changed. Reopen the desk.');
+      const rule=rules.find(r=>r.folderId===el('folder').value),folder=taxonomy.find(f=>f.id===rule?.folderId);
+      if(!rule||!folder||folder.path!==rule.path)throw Error('Select an active saved folder rule.');
+      return rule;
+    }
+    function previewSmart(){
+      clearSmartPlan();
+      const rule=smartInputs(),base=smartBaseline(),draft=sortSmartDraft(rule,el('smartName').value,smartEngine,base.collections,Date.now());
+      const preview=sortSmartPreview(approvedItems(),draft,smartEngine);
+      smartPlan={rule:JSON.stringify(rule),base,draft,preview,stamp:stamp()};
+      el('smartPreviewText').textContent=draft.name+'\n'+smartEngine.smartExplain(draft)+'\n'+preview.count+' matches · '+preview.unreviewed+' not reviewed\n'+(preview.count>25?'First 25 by ID:\n':'')+preview.sample.map(i=>i.name+' · '+i.folder+' · '+i.stage).join('\n')+'\nDynamic membership can change later. No file moves.';
+      controls();
+    }
+    async function createSmart(){
+      if(busy||!smartPlan)return;
+      const plan=smartPlan;busy=true;controls();
+      try{
+        check();if(!navigator.locks?.request)throw Error('Local locking required.');
+        if(!confirm('Create "'+plan.draft.name+'" with '+plan.preview.count+' current matches ('+plan.preview.unreviewed+' not reviewed)? Dynamic substring rules may include other files later. No Drive or Sheet changes.'))return;
+        await navigator.locks.request('jack-vault-sort-rules-'+ctx.account+'-'+ctx.sheetId,{ifAvailable:true,mode:'exclusive'},async lock=>{
+          if(!lock)throw Error('Another window is editing this workspace.');
+          const rule=smartInputs(),base=smartBaseline();
+          if(smartPlan!==plan||JSON.stringify(rule)!==plan.rule||base.k!==plan.base.k||base.raw!==plan.base.raw||stamp()!==plan.stamp||el('smartName').value.trim()!==plan.draft.name)throw Error('Collection preview changed. Preview again.');
+          const current=sortSmartPreview(approvedItems(),plan.draft,smartEngine);
+          if(current.evidence!==plan.preview.evidence)throw Error('Collection membership or metadata changed. Preview again.');
+          check();if(localStorage.getItem(base.k)!==base.raw)throw Error('Collection storage changed. Preview again.');
+          sortSaveSmartDraft([...base.collections,plan.draft]);
+          clearSmartPlan();el('smartName').value='';el('status').textContent='Smart Collection created locally. Open Smart Collections to browse or edit.';
+        });
+      }catch(e){clearSmartPlan();el('status').textContent=e.message;}finally{busy=false;controls();}
+    }
     const stamp=()=>JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt]);
     const selected=()=>Array.from(el('results').selectedOptions).map(o=>result?.rows.find(r=>r.item.id===o.value)).filter(Boolean);
     const reviewable=r=>r&&['suggested','ambiguous'].includes(r.status);
@@ -12608,6 +12684,7 @@ async function nativeMediaPost(route,body,signal){
       el('reject').disabled=!valid;
       el('history').disabled=!ready;el('removeDecision').disabled=!ready||!el('history').selectedOptions.length;
       el('exportDecisions').disabled=!ready||!decisions.length;
+      el('smartName').disabled=!ready;el('smartPreview').disabled=!ready||!rules.some(r=>r.folderId===el('folder').value);el('smartSave').disabled=!ready||!smartPlan;
     }
     function clearResults(){result=null;offset=0;previewStamp='';el('results').replaceChildren();el('decisionDestination').replaceChildren();el('counts').textContent='';el('detail').textContent='';el('collections').textContent='';controls();}
     function editor(){
@@ -12625,7 +12702,7 @@ async function nativeMediaPost(route,body,signal){
       el('inactive').textContent=compiled.inactive.length?compiled.inactive.length+' disabled rules:\n'+compiled.inactive.map(r=>r.path).join('\n'):'';
       el('taxonomy').textContent=taxonomy.map(f=>f.path+' · '+(counts.get(f.path)||0)+' media').join('\n')||'No uniquely mapped non-root folders.';
       el('status').textContent=taxonomy.length+' mapped folders · '+rules.length+' / 40 local rules · Discovery '+state.lastDiscoveryAt+'. No cloud changes.';
-      editor();clearResults();renderHistory();controls();
+      editor();clearResults();renderHistory();clearSmartPlan();controls();
     }
     function approvedItems(){
       return state.images.filter(i=>!i.demo).map(i=>({...i,stage:reviewStage(i),description:effectiveDescription(i),tags:effectiveTags(i),favorite:state.favorites.has(i.id)}));
@@ -12711,7 +12788,7 @@ async function nativeMediaPost(route,body,signal){
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
     function clear(){
       ctx=null;raw=null;rules=[];taxonomy=[];result=null;offset=0;decisionRaw=null;decisions=[];previewStamp='';
-      el('history').replaceChildren();el('decisionDestination').replaceChildren();el('decisionCount').textContent='';
+      el('history').replaceChildren();el('decisionDestination').replaceChildren();el('decisionCount').textContent='';smartPlan=null;el('smartName').value='';el('smartPreviewText').textContent='';
       for(const n of ['folder','results'])el(n).replaceChildren();
       for(const n of ['status','counts','detail','collections','taxonomy','inactive'])el(n).textContent='';
       el('aliases').value='';el('query').value='';controls();
@@ -12719,7 +12796,10 @@ async function nativeMediaPost(route,body,signal){
     sortingCloseForAuth=()=>{if(dlg.open)dlg.close();clear();};
     btn.addEventListener('click',()=>{if(busy||dlg.open)return;clear();dlg.showModal();try{ctx=aiReviewWorkspace();epoch=state.authEpoch;reload();}catch(e){ctx=null;el('status').textContent=e.message;controls();}});
     el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
-    el('folder').addEventListener('change',()=>safe(editor));
+    el('folder').addEventListener('change',()=>safe(()=>{editor();clearSmartPlan();}));
+    el('smartName').addEventListener('input',clearSmartPlan);
+    el('smartPreview').addEventListener('click',()=>safe(previewSmart));
+    el('smartSave').addEventListener('click',()=>void createSmart());
     el('save').addEventListener('click',()=>void write('save'));el('remove').addEventListener('click',()=>void write('remove'));
     el('scan').addEventListener('click',()=>safe(()=>scan(0)));
     for(const n of ['filter','query'])el(n).addEventListener('input',clearResults);
