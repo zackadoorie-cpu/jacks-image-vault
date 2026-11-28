@@ -1,0 +1,33 @@
+name: Publish v3.2.3 Single File Organization
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v323-single-move.yml'
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'zackadoorie-cpu/jacks-image-vault' &&
+      startsWith(github.event.head_commit.message, 'release: v3.2.3 sorting')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify merged PR, successful CI, and exact approved source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view v3.2.3 --repo "$REPO" >/dev/null 2>&1; then exit 0; fi
+          if gh api "repos/$REPO/git/ref/tags/v3.2.3" >/dev/null 2>&1; then exit 1; fi
+          gh pr view 152 --repo "$REPO" --json state,mergedAt --jq 'select(.state == "MERGED" and .mergedAt != null) | .mergedAt' | grep -q .
+          test "$(gh api "repos/$REPO/actions/runs/46176748058" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/46176748058" --jq .head_sha)" = d2aa1f8fdf49054eb5f46267eb3c5ab521dbff4c
+          test "$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = 4e6d1a3df2702e5a737adec80f7f1135897a7d56
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$REPO" --ref main -f version=3.2.3
