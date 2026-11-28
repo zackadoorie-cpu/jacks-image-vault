@@ -30,7 +30,7 @@ test('review integration requires explicit consent and before/after live checks;
  assert.equal((branch.match(/await liveCheck\(p,t\)/g)||[]).length,2);
  assert.match(branch,/AI suggestion only; not saved or approved/);
  assert.doesNotMatch(branch,/addParents|removeParents|sheetWriteApply|driveRenameApply|localStorage\.setItem/);
- const call=app.slice(app.indexOf('  async function aiDestinationCall('),app.indexOf('  // Optional AI panel:'));
+ const call=app.slice(app.indexOf('  async function aiDestinationCall('),app.indexOf('  function initAiApprovalWorkspace()'));
  assert.match(call,/nativeVersionCompare\(status\.builtinVersion,'3\.2\.1'\)/);
  assert.match(call,/Action:'destination',Consent:true,Destination:payload/);
  assert.match(call,/\/__vault_gemini/);
