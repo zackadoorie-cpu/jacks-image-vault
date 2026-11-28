@@ -12410,6 +12410,36 @@ async function nativeMediaPost(route,body,signal){
     return plan.aiNote;
   }
   // Phase 3.0D1: deterministic local recommendations, no remote writes.
+  // Classify owner-attested metadata only. Send relative labels, never Drive IDs or images.
+  function aiDestinationInput(p,e,item,taxonomy){
+    if(!e||e.id!==p.id||aiApprovalStatus(p,item,e)!=='attested')throw Error('Save current individual owner review first.');
+    const fields=aiApprovalEvidence(p,e.fields,e.at).fields;
+    const description=fields.description?p.description.trim():'',tags=fields.tags?p.tags.trim():'';
+    if(!description&&!tags)throw Error('Review and select description or tags first.');
+    const source=taxonomy.filter(f=>f.path===p.folder);
+    if(source.length!==1)throw Error('Current folder is not uniquely mapped; verify Drive folders.');
+    const candidates=taxonomy.filter(f=>f.rootId===source[0].rootId&&f.id!==source[0].id);
+    if(!candidates.length||candidates.length>40)throw Error('Need 1–40 existing same-root destination folders. Larger taxonomies require a later scoped workflow.');
+    const labels=candidates.map(f=>f.path.slice(f.rootPath.length+1));
+    if(labels.some(x=>!x||Array.from(x).length>160||/[\u0000-\u001f\u007f]/.test(x))||new Set(labels.map(x=>x.toLowerCase())).size!==labels.length)throw Error('Folder labels are ambiguous or exceed the supported limit.');
+    return {source:source[0],candidates,payload:{description,tags,folders:labels}};
+  }
+  function aiDestinationResult(result,candidates){
+    if(!result||!Number.isInteger(result.choice)||result.choice<0||result.choice>candidates.length||typeof result.reason!=='string'||!result.reason.trim()||Array.from(result.reason).length>240||/[\u0000-\u001f\u007f]/.test(result.reason))throw Error('Invalid AI destination response.');
+    return {folder:result.choice===0?null:candidates[result.choice-1],reason:result.reason};
+  }
+  async function aiDestinationCall(payload,guard){
+    guard();
+    const res=await fetch('/__vault_update/status',{cache:'no-store'});
+    if(!res.ok)throw Error('Install the matching Windows executable.');
+    const status=await res.json();guard();
+    if(nativeVersionCompare(status.builtinVersion,'3.2.1')===null||nativeVersionCompare(status.builtinVersion,'3.2.1')<0||!status.nonce)throw Error('Folder suggestions require Windows engine 3.2.1 or newer, not only the UI patch.');
+    const response=await fetch('/__vault_gemini',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Vault-Nonce':status.nonce},body:JSON.stringify({Action:'destination',Consent:true,Destination:payload})});
+    const data=await response.json();guard();
+    if(!response.ok)throw Error(data.error||'Gemini request failed; no automatic retry.');
+    return data;
+  }
+
   const SORT_RULE_LIMIT=40,SORT_ALIAS_LIMIT=8,SORT_STORAGE_LIMIT=100000,SORT_PREVIEW_LIMIT=100;
   function sortID(s){return typeof s==='string'&&/^[A-Za-z0-9_-]{10,100}$/.test(s);}
   function sortText(s){return String(s??'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim().replace(/\s+/g,' ');}
@@ -13000,36 +13030,6 @@ async function nativeMediaPost(route,body,signal){
     el('openCollections').addEventListener('click',()=>safe(()=>{check();dlg.close();displayPage('smart');render();}));
     el('export').addEventListener('click',()=>safe(()=>{check();const data=localStorage.getItem(key());const payload=sortSerialize(sortParse(data,ctx),ctx);const u=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-sorting-rules.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);}));
     controls();
-  }
-
-  // Classify owner-attested metadata only. Send relative labels, never Drive IDs or images.
-  function aiDestinationInput(p,e,item,taxonomy){
-    if(!e||e.id!==p.id||aiApprovalStatus(p,item,e)!=='attested')throw Error('Save current individual owner review first.');
-    const fields=aiApprovalEvidence(p,e.fields,e.at).fields;
-    const description=fields.description?p.description.trim():'',tags=fields.tags?p.tags.trim():'';
-    if(!description&&!tags)throw Error('Review and select description or tags first.');
-    const source=taxonomy.filter(f=>f.path===p.folder);
-    if(source.length!==1)throw Error('Current folder is not uniquely mapped; verify Drive folders.');
-    const candidates=taxonomy.filter(f=>f.rootId===source[0].rootId&&f.id!==source[0].id);
-    if(!candidates.length||candidates.length>40)throw Error('Need 1–40 existing same-root destination folders. Larger taxonomies require a later scoped workflow.');
-    const labels=candidates.map(f=>f.path.slice(f.rootPath.length+1));
-    if(labels.some(x=>!x||Array.from(x).length>160||/[\u0000-\u001f\u007f]/.test(x))||new Set(labels.map(x=>x.toLowerCase())).size!==labels.length)throw Error('Folder labels are ambiguous or exceed the supported limit.');
-    return {source:source[0],candidates,payload:{description,tags,folders:labels}};
-  }
-  function aiDestinationResult(result,candidates){
-    if(!result||!Number.isInteger(result.choice)||result.choice<0||result.choice>candidates.length||typeof result.reason!=='string'||!result.reason.trim()||Array.from(result.reason).length>240||/[\u0000-\u001f\u007f]/.test(result.reason))throw Error('Invalid AI destination response.');
-    return {folder:result.choice===0?null:candidates[result.choice-1],reason:result.reason};
-  }
-  async function aiDestinationCall(payload,guard){
-    guard();
-    const res=await fetch('/__vault_update/status',{cache:'no-store'});
-    if(!res.ok)throw Error('Install the matching Windows executable.');
-    const status=await res.json();guard();
-    if(nativeVersionCompare(status.builtinVersion,'3.2.1')===null||nativeVersionCompare(status.builtinVersion,'3.2.1')<0||!status.nonce)throw Error('Folder suggestions require Windows engine 3.2.1 or newer, not only the UI patch.');
-    const response=await fetch('/__vault_gemini',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Vault-Nonce':status.nonce},body:JSON.stringify({Action:'destination',Consent:true,Destination:payload})});
-    const data=await response.json();guard();
-    if(!response.ok)throw Error(data.error||'Gemini request failed; no automatic retry.');
-    return data;
   }
 
   function initAiApprovalWorkspace(){
