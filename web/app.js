@@ -3934,7 +3934,7 @@
     const changed = clientId !== state.config.clientId || sheetId !== state.config.sheetId;
     if (changed && state.connected) disconnect();
     if(changed){
-      clearAutoBinding();state.autoReconnect=false;state.authEpoch++;aiCloseForAuth();aiApprovalClose();
+      clearAutoBinding();state.autoReconnect=false;state.authEpoch++;aiCloseForAuth();aiApprovalClose();sortingCloseForAuth();
       try{localStorage.setItem(APP_PREFS_STORAGE,JSON.stringify({...readPreferences(),autoReconnect:false}));}catch{}
     }
     state.config = {clientId, sheetId};
@@ -4010,7 +4010,7 @@
     const id=desktopFlowId;
     if(!id)return;
     desktopFlowId='';
-    state.authEpoch++;aiCloseForAuth();aiApprovalClose();
+    state.authEpoch++;aiCloseForAuth();aiApprovalClose();sortingCloseForAuth();
     state.authMode='idle';
     $('desktopAuthCancelButton').disabled=true;
     $('desktopAuthConnectButton').disabled=false;
@@ -6037,7 +6037,7 @@
       const flow=driveRenameFlowId;driveRenameFlowId='';
       void desktopAuthPost('cancel',{flowId:flow}).catch(()=>{});
     }
-    state.authEpoch++;aiCloseForAuth();aiApprovalClose();
+    state.authEpoch++;aiCloseForAuth();aiApprovalClose();sortingCloseForAuth();
     state.authMode='idle';
     state.autoReconnect=false;
     state.autoReconnectStatus='';
@@ -12409,8 +12409,210 @@ async function nativeMediaPost(route,body,signal){
     if(!aiReviewMatches(p,item,live,row,n))throw Error('Inspected Drive version or exact Manifest baseline changed. Re-inspect before writing.');
     return plan.aiNote;
   }
+  // Phase 3.0D1: deterministic local recommendations, no remote writes.
+  const SORT_RULE_LIMIT=40,SORT_ALIAS_LIMIT=8,SORT_STORAGE_LIMIT=100000,SORT_PREVIEW_LIMIT=100;
+  function sortID(s){return typeof s==='string'&&/^[A-Za-z0-9_-]{10,100}$/.test(s);}
+  function sortText(s){return String(s??'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim().replace(/\s+/g,' ');}
+  function sortPath(s){return typeof s==='string'&&s.length>0&&s.length<=1000&&s.split('/').every(p=>p&&p.trim()===p&&p!=='.'&&p!=='..'&&!/[\u0000-\u001f\u007f\\]/.test(p));}
+  function sortPathKey(s){return s.normalize('NFKC').toLowerCase();}
+  function sortUniqueFolders(list){
+    const ids=new Map(),paths=new Map();
+    for(const f of list){if(!f||!sortID(f.id)||!sortPath(f.path))continue;
+      ids.set(f.id,(ids.get(f.id)||0)+1);const key=sortPathKey(f.path);paths.set(key,(paths.get(key)||0)+1);}
+    return list.filter(f=>f&&!f.missing&&sortID(f.id)&&sortPath(f.path)&&ids.get(f.id)===1&&paths.get(sortPathKey(f.path))===1);
+  }
+  function sortTaxonomy(sources,roots){
+    if(!Array.isArray(sources)||!Array.isArray(roots))throw Error('Verified folder discovery required.');
+    const rootList=sortUniqueFolders(roots);
+    const rootIds=new Set(roots.map(r=>r?.id));
+    const verified=sortUniqueFolders(sources);
+    const usableRoots=rootList.filter(r=>verified.some(f=>f.id===r.id&&f.path===r.path));
+    return verified.filter(f=>!rootIds.has(f.id)).flatMap(f=>{
+      const matches=usableRoots.filter(r=>f.path.startsWith(r.path+'/'));
+      return matches.length===1?[{id:f.id,path:f.path,rootId:matches[0].id,rootPath:matches[0].path}]:[];
+    }).sort((a,b)=>a.path.localeCompare(b.path)||a.id.localeCompare(b.id));
+  }
+  function sortRule(r){
+    if(!r||!sortID(r.folderId)||!sortPath(r.path)||!['any','all'].includes(r.mode)||!['description','tags','both'].includes(r.field)||!Array.isArray(r.aliases)||!r.aliases.length||r.aliases.length>SORT_ALIAS_LIMIT)throw Error('Choose a folder and 1–8 aliases.');
+    const aliases=r.aliases.map(a=>{
+      if(typeof a!=='string'||a.length>100||/[\u0000-\u001f\u007f]/.test(a)||!sortText(a))throw Error('Invalid alias.');
+      return a.trim();
+    });
+    if(new Set(aliases.map(sortText)).size!==aliases.length)throw Error('Duplicate normalized aliases.');
+    return {folderId:r.folderId,path:r.path,mode:r.mode,field:r.field,aliases};
+  }
+  function sortParse(raw,ctx){
+    if(!ctx||!sortID(ctx.account)||!sortID(ctx.sheetId))throw Error('Verified account and Sheet required.');
+    if(raw===null)return [];
+    if(typeof raw!=='string'||raw.length>SORT_STORAGE_LIMIT)throw Error('Sorting rules exceed storage limit.');
+    let o;try{o=JSON.parse(raw)}catch{throw Error('Sorting rules are damaged; original data preserved.');}
+    if(!o||o.schema!==1||o.account!==ctx.account||o.sheetId!==ctx.sheetId||!Array.isArray(o.rules)||o.rules.length>SORT_RULE_LIMIT)throw Error('Invalid sorting rule workspace.');
+    const rules=o.rules.map(sortRule);
+    if(new Set(rules.map(r=>r.folderId)).size!==rules.length)throw Error('Duplicate destination rule.');
+    return rules;
+  }
+  function sortSerialize(rules,ctx){
+    const raw=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,rules:rules.map(sortRule)});
+    sortParse(raw,ctx);return raw;
+  }
+  function sortCompile(rules,taxonomy){
+    const byId=new Map(taxonomy.map(f=>[f.id,f]));
+    const active=[],inactive=[];
+    for(const r of rules.map(sortRule)){
+      const f=byId.get(r.folderId);
+      if(!f||f.path!==r.path){inactive.push(r);continue;}
+      active.push({...r,folder:f,terms:r.aliases.map(a=>({label:a,value:' '+sortText(a)+' '}))});
+    }
+    return {active,inactive};
+  }
+  function sortRecommend(item,compiled,taxonomy){
+    const source=taxonomy instanceof Map?taxonomy.get(item.folder):taxonomy.find(f=>f.path===item.folder);
+    if(item.demo||item.newInDrive||!sortID(item.id)||!Number.isSafeInteger(item.manifestRow)||item.manifestRow<2||!source||
+       !['reviewed','source-reviewed'].includes(item.stage)||!String(item.description||'').trim())
+      return {status:'ineligible',matches:[]};
+    const desc=' '+sortText(item.description)+' ',tags=' '+sortText(item.tags)+' ';
+    const matches=[];
+    for(const r of compiled.active){
+      if(r.folder.rootId!==source.rootId)continue;
+      const hits=r.terms.filter(t=>(r.field!=='tags'&&desc.includes(t.value))||(r.field!=='description'&&tags.includes(t.value)));
+      if(r.mode==='all'?hits.length===r.terms.length:hits.length>0)matches.push({id:r.folder.id,path:r.folder.path,reasons:hits.map(t=>t.label)});
+    }
+    return {status:matches.length>1?'ambiguous':!matches.length?'unmatched':matches[0].id===source.id?'current':'suggested',matches};
+  }
+  function sortScan(items,compiled,taxonomy,{status='all',query='',offset=0}={}){
+    if(!['all','suggested','ambiguous','unmatched','current','ineligible'].includes(status)||!Number.isSafeInteger(offset)||offset<0||offset%SORT_PREVIEW_LIMIT)throw Error('Invalid sorting preview filter.');
+    const counts={suggested:0,ambiguous:0,unmatched:0,current:0,ineligible:0},rows=[],seen=new Set(),duplicates=new Set(),byPath=new Map(taxonomy.map(f=>[f.path,f]));
+    for(const item of items){if(seen.has(item.id))duplicates.add(item.id);seen.add(item.id);}
+    seen.clear();let total=0;const needle=sortText(query);
+    for(const item of items){
+      if(seen.has(item.id)||item.demo)continue;seen.add(item.id);
+      const r=duplicates.has(item.id)?{status:'ineligible',matches:[]}:sortRecommend(item,compiled,byPath);
+      counts[r.status]++;
+      if(status!=='all'&&status!==r.status||needle&&!sortText(item.name+' '+item.folder+' '+r.matches.map(m=>m.path).join(' ')).includes(needle))continue;
+      if(total>=offset&&rows.length<SORT_PREVIEW_LIMIT)rows.push({item,...r});
+      total++;
+    }
+    return {counts,total,rows};
+  }
+  function sortCollectionMatches(item,collections,engine){
+    if(!['reviewed','source-reviewed'].includes(item.stage)||item.demo||item.newInDrive||!String(item.description||'').trim())return [];
+    return collections.filter(c=>engine.smartMatch(item,c,{description:item.description,tags:item.tags,favorite:!!item.favorite}).matched).map(c=>({id:c.id,name:c.name,reasons:engine.smartMatch(item,c,{description:item.description,tags:item.tags,favorite:!!item.favorite}).reasons}));
+  }
   let aiApprovalClose=()=>{};
   let aiApprovalOpen=()=>{};
+  let sortingCloseForAuth=()=>{};
+  function initSortingDesk(){
+    const anchor=$('sidebarUpdates');
+    if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
+    const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='Intelligent Sorting';anchor.after(btn);
+    const dlg=document.createElement('dialog');dlg.className='dialog';dlg.setAttribute('aria-label','Intelligent Sorting Desk');dlg.style.width='min(1150px,94vw)';dlg.style.maxWidth='94vw';
+    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">ORGANIZE · LOCAL ONLY</p><h2>Intelligent Sorting Desk</h2></div><button class="icon-button" data-sort="close" type="button" aria-label="Close">×</button></div><p class="dialog-copy">Recommendations use reviewed catalog descriptions and tags, not unapproved AI drafts. No Gemini requests, moves, renames or Sheet changes. Folder mappings come from the last verified discovery; refresh Drive before relying on them.</p><p data-sort="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px"><div><h3>Folder rules</h3><label class="field-label">Existing destination<select class="field" data-sort="folder"></select></label><label class="field-label">Match field<select class="field" data-sort="field"><option value="both">Description or tags</option><option value="description">Description</option><option value="tags">Tags</option></select></label><label class="field-label">Match mode<select class="field" data-sort="mode"><option value="any">Any alias</option><option value="all">All aliases</option></select></label><label class="field-label">Aliases (one per line, max 8)<textarea class="field" data-sort="aliases" rows="5" maxlength="808" placeholder="Example: kitten&#10;cat"></textarea></label><div class="dialog-actions"><button class="btn primary" type="button" data-sort="save">Save local rule</button><button class="btn outline" type="button" data-sort="remove">Delete rule</button><button class="btn outline" type="button" data-sort="export">Export rules</button></div><p data-sort="inactive" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><p class="field-help">Whole words or phrases, no automatic defaults. A renamed or missing destination disables its old rule. Select the current path and explicitly save to rebind it.</p></div><div><h3>Taxonomy snapshot</h3><pre data-sort="taxonomy" style="max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><h3>Smart Collections integration</h3><p class="field-help">Choose a result to see matching existing collections using their own existing rule semantics. No membership or rules are modified here.</p><pre data-sort="collections" style="max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><button class="btn outline" data-sort="openCollections" type="button">Open Smart Collections</button></div></div><hr><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end"><label class="field-label">Result filter<select class="field" data-sort="filter"><option value="suggested">Suggested destinations</option><option value="ambiguous">Ambiguous</option><option value="unmatched">No matching rule</option><option value="current">Current folder matches</option><option value="ineligible">Not eligible</option><option value="all">All records</option></select></label><label class="field-label">Find name or folder<input class="field" data-sort="query" maxlength="150"></label><button class="btn primary" data-sort="scan" type="button">Run local preview</button></div><p data-sort="counts"></p><label class="field-label">Results<select class="field" data-sort="results" size="9" style="height:auto;width:100%"></select></label><div class="dialog-actions"><button class="btn outline" data-sort="prev" type="button">Previous 100</button><button class="btn outline" data-sort="next" type="button">Next 100</button></div><pre data-sort="detail" style="max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    document.body.append(dlg);
+    const el=n=>dlg.querySelector('[data-sort="'+n+'"]');
+    let ctx=null,epoch=0,raw=null,rules=[],taxonomy=[],result=null,offset=0,busy=false;
+    const key=()=> 'jack-vault-sorting-rules-v1-'+ctx.account+'-'+ctx.sheetId;
+    const check=()=>{const c=aiReviewWorkspace();if(!dlg.open||!ctx||epoch!==state.authEpoch||c.account!==ctx.account||c.sheetId!==ctx.sheetId)throw Error('Workspace changed. Reopen Sorting Desk.');};
+    function currentTaxonomy(){
+      check();
+      if(!state.lastDiscoveryAt||state.discoveryError)throw Error('Complete a successful Drive folder discovery first.');
+      return sortTaxonomy(state.folderSources,state.libraryRoots);
+    }
+    function controls(){
+      const ready=!!ctx&&!busy;
+      for(const n of ['folder','field','mode','aliases','save','remove','export','scan','query','filter','openCollections','results'])el(n).disabled=!ready;
+      el('save').disabled=!ready||!el('folder').value||!taxonomy.some(f=>f.id===el('folder').value);
+      el('remove').disabled=!ready||!rules.some(r=>r.folderId===el('folder').value);
+      el('prev').disabled=!ready||!result||offset===0;el('next').disabled=!ready||!result||offset+SORT_PREVIEW_LIMIT>=result.total;
+    }
+    function clearResults(){result=null;offset=0;el('results').replaceChildren();el('counts').textContent='';el('detail').textContent='';el('collections').textContent='';controls();}
+    function editor(){
+      const r=rules.find(x=>x.folderId===el('folder').value);
+      el('field').value=r?.field||'both';el('mode').value=r?.mode||'any';el('aliases').value=r?.aliases.join('\n')||'';controls();
+    }
+    function reload(preferred=''){
+      check();raw=localStorage.getItem(key());rules=sortParse(raw,ctx);taxonomy=currentTaxonomy();
+      el('folder').replaceChildren(new Option('Choose an existing folder',''));
+      const counts=new Map();for(const i of state.images)if(!i.demo)counts.set(i.folder,(counts.get(i.folder)||0)+1);
+      for(const f of taxonomy)el('folder').append(new Option(f.path+' · '+(counts.get(f.path)||0)+' media'+(rules.some(r=>r.folderId===f.id)?' · rule saved':''),f.id));
+      for(const r of rules)if(!taxonomy.some(f=>f.id===r.folderId))el('folder').append(new Option(r.path+' · unavailable rule (delete only)',r.folderId));
+      if(Array.from(el('folder').options).some(o=>o.value===preferred))el('folder').value=preferred;
+      const compiled=sortCompile(rules,taxonomy);
+      el('inactive').textContent=compiled.inactive.length?compiled.inactive.length+' disabled rules:\n'+compiled.inactive.map(r=>r.path).join('\n'):'';
+      el('taxonomy').textContent=taxonomy.map(f=>f.path+' · '+(counts.get(f.path)||0)+' media').join('\n')||'No uniquely mapped non-root folders.';
+      el('status').textContent=taxonomy.length+' mapped folders · '+rules.length+' / 40 local rules · Discovery '+state.lastDiscoveryAt+'. No cloud changes.';
+      editor();clearResults();
+    }
+    function approvedItems(){
+      return state.images.filter(i=>!i.demo).map(i=>({...i,stage:reviewStage(i),description:effectiveDescription(i),tags:effectiveTags(i),favorite:state.favorites.has(i.id)}));
+    }
+    function scan(page=0){
+      check();const currentRaw=localStorage.getItem(key());
+      if(currentRaw!==raw){reload(el('folder').value);throw Error('Rules changed in another window. Preview again.');}
+      const current=currentTaxonomy();
+      if(JSON.stringify(current)!==JSON.stringify(taxonomy)){reload(el('folder').value);throw Error('Folder mapping changed. Preview again.');}
+      offset=page;
+      const items=approvedItems();result=sortScan(items,sortCompile(rules,taxonomy),taxonomy,{status:el('filter').value,query:el('query').value,offset});
+      if(offset>=result.total&&offset){return scan(0);}
+      el('results').replaceChildren();
+      for(const r of result.rows)el('results').append(new Option(r.item.name+' · '+r.status+(r.matches.length?' → '+r.matches.map(m=>m.path).join(' / '):''),r.item.id));
+      el('counts').textContent=Object.entries(result.counts).map(([k,v])=>k+': '+v).join(' · ')+' | Showing '+(result.total?offset+1:0)+'–'+(offset+result.rows.length)+' of '+result.total;
+      el('detail').textContent='';el('collections').textContent='';controls();
+      if(el('results').options.length){el('results').selectedIndex=0;showResult();}
+    }
+    function showResult(){
+      check();const row=result?.rows.find(r=>r.item.id===el('results').value);
+      if(!row)return;
+      if(localStorage.getItem(key())!==raw||JSON.stringify(currentTaxonomy())!==JSON.stringify(taxonomy)){reload();throw Error('Rules or folders changed. Preview again.');}
+      const live=state.images.find(i=>i.id===row.item.id);
+      const fresh=live?{...live,stage:reviewStage(live),description:effectiveDescription(live),tags:effectiveTags(live),favorite:state.favorites.has(live.id)}:null;
+      if(!fresh||['name','folder','description','tags','stage','manifestRow','newInDrive','mime','size','category','favorite'].some(k=>fresh[k]!==row.item[k])){clearResults();throw Error('Catalog record changed. Run a fresh preview.');}
+      el('detail').textContent=row.item.name+'\nCurrent: '+row.item.folder+'\nStatus: '+row.status+'\n'+row.matches.map(m=>m.path+' — matched: '+m.reasons.join(', ')).join('\n')+(row.status==='ambiguous'?'\nNo destination chosen.':'')+'\nMetadata source: '+row.item.stage;
+      if(row.status==='ineligible'){el('collections').textContent='Not eligible for approved-metadata sorting.';return;}
+      if(!state.smartStorageHealthy){el('collections').textContent='Existing Smart Collections need recovery.';return;}
+      const matches=sortCollectionMatches(fresh,allSmartCollections(),smartEngine);
+      el('collections').textContent=matches.map(m=>m.name+' — '+m.reasons.join(' · ')).join('\n')||'No existing Smart Collection matches.';
+    }
+    async function write(action){
+      if(busy)return;busy=true;controls();
+      try{
+        check();if(!navigator.locks?.request)throw Error('A current browser or WebView2 with local locking is required to save rules.');
+        const chosen=el('folder').value;
+        await navigator.locks.request('jack-vault-sort-rules-'+ctx.account+'-'+ctx.sheetId,{ifAvailable:true,mode:'exclusive'},async lock=>{
+          if(!lock)throw Error('Another window is editing rules.');
+          check();if(localStorage.getItem(key())!==raw)throw Error('Rules changed in another window. Reopen before editing.');
+          const folders=currentTaxonomy();let next=rules.filter(r=>r.folderId!==chosen);
+          if(action==='save'){
+            const f=folders.find(x=>x.id===chosen);if(!f||!taxonomy.some(x=>x.id===chosen&&x.path===f.path))throw Error('Destination changed. Reopen and choose again.');
+            const rule=sortRule({folderId:f.id,path:f.path,field:el('field').value,mode:el('mode').value,aliases:el('aliases').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+            next.push(rule);
+          }else if(!rules.some(r=>r.folderId===chosen)||!confirm('Delete this local sorting rule? Original files will not change.'))return;
+          const payload=sortSerialize(next,ctx);check();localStorage.setItem(key(),payload);reload(chosen);
+          el('status').textContent='Local rules saved. Run a fresh preview.';
+        });
+      }catch(e){el('status').textContent=e.message;}finally{busy=false;controls();}
+    }
+    function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
+    function clear(){
+      ctx=null;raw=null;rules=[];taxonomy=[];result=null;offset=0;
+      for(const n of ['folder','results'])el(n).replaceChildren();
+      for(const n of ['status','counts','detail','collections','taxonomy','inactive'])el(n).textContent='';
+      el('aliases').value='';el('query').value='';controls();
+    }
+    sortingCloseForAuth=()=>{if(dlg.open)dlg.close();clear();};
+    btn.addEventListener('click',()=>{if(busy||dlg.open)return;clear();dlg.showModal();try{ctx=aiReviewWorkspace();epoch=state.authEpoch;reload();}catch(e){ctx=null;el('status').textContent=e.message;controls();}});
+    el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
+    el('folder').addEventListener('change',()=>safe(editor));
+    el('save').addEventListener('click',()=>void write('save'));el('remove').addEventListener('click',()=>void write('remove'));
+    el('scan').addEventListener('click',()=>safe(()=>scan(0)));
+    for(const n of ['filter','query'])el(n).addEventListener('input',clearResults);
+    el('prev').addEventListener('click',()=>safe(()=>scan(Math.max(0,offset-SORT_PREVIEW_LIMIT))));
+    el('next').addEventListener('click',()=>safe(()=>scan(offset+SORT_PREVIEW_LIMIT)));
+    el('results').addEventListener('change',()=>safe(showResult));
+    el('openCollections').addEventListener('click',()=>safe(()=>{check();dlg.close();displayPage('smart');render();}));
+    el('export').addEventListener('click',()=>safe(()=>{check();const data=localStorage.getItem(key());const payload=sortSerialize(sortParse(data,ctx),ctx);const u=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-sorting-rules.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);}));
+    controls();
+  }
+
   function initAiApprovalWorkspace(){
     const anchor=$('sidebarUpdates');
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
@@ -12987,6 +13189,7 @@ async function nativeMediaPost(route,body,signal){
   }
 
   function init() {
+    initSortingDesk();
     initAiApprovalWorkspace();
     initGeminiFoundation();
     if(IN_NATIVE_DESKTOP){
