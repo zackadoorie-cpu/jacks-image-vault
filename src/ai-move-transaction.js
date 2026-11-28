@@ -89,7 +89,7 @@ function requestPlan(p,ctx){
  const drive='https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(p.fileId);
  const sheet='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(p.sheetId);
  const readFile=drive+'?'+new URLSearchParams({fields:DRIVE_FIELDS,supportsAllDrives:'true'});
- const readRow=sheet+'?'+new URLSearchParams({includeGridData:'true',ranges:"'Manifest'!A"+p.row+':L'+p.row,fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))) )'.replace(/ /g,'')});
+ const readRow=sheet+'?'+new URLSearchParams({includeGridData:'true',ranges:"'Manifest'!A"+p.row+':L'+p.row,fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'});
  const move=drive+'?'+new URLSearchParams({addParents:p.destination.id,removeParents:p.source.id,fields:DRIVE_FIELDS,supportsAllDrives:'true'});
  const requests=[[1,p.after.B],[11,p.after.L]].map(([col,value])=>({updateCells:{range:{sheetId:p.manifestTabId,startRowIndex:p.row-1,endRowIndex:p.row,startColumnIndex:col,endColumnIndex:col+1},rows:[{values:[{userEnteredValue:{stringValue:value}}]}],fields:'userEnteredValue'}}));
  return {readFile,readRow,move:{url:move,method:'PATCH',payload:{}},sync:{url:sheet+':batchUpdate',method:'POST',payload:{requests}}};
@@ -135,4 +135,62 @@ function recoveryObservation(j,ctx,file,row){
  return o;
 }
 
-module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation};
+
+// Positive opt-in in the inventory. Existing read-only rules never imply approval.
+const POLICY_LABEL='Approved file organization';
+const POLICY_TEXT='Original Drive files may be renamed or moved only after explicit owner approval, live verification and journaled inventory synchronization. No deletion or content alteration.';
+function policyAllowed(data){
+ const tabs=(data?.sheets||[]).filter(s=>s.properties?.title==='Rules');
+ if(tabs.length!==1)return false;
+ const hits=(tabs[0].data||[]).filter(g=>g.startRow===1&&(g.startColumn||0)===0);
+ if(hits.length!==1||hits[0].rowData?.length!==1)return false;
+ const v=hits[0].rowData[0].values||[];
+ const literal=i=>v[i]?.userEnteredValue?.stringValue;
+ return v.length===2&&literal(0)===POLICY_LABEL&&literal(1)===POLICY_TEXT;
+}
+function protectedTarget(data,p){
+ const matches=(data?.sheets||[]).filter(s=>s.properties?.title==='Manifest'&&s.properties?.sheetId===p.manifestTabId);
+ if(matches.length!==1)throw Error('Manifest protection metadata unavailable.');
+ // Any named-range protection is conservatively blocked. Do not infer exemptions.
+ const protections=matches[0].protectedRanges;
+ if(protections!==undefined&&!Array.isArray(protections))throw Error('Invalid protection metadata.');
+ for(const x of protections||[]){
+  const g=x.range;if(!g||x.namedRangeId||g.sheetId!==p.manifestTabId)throw Error('Manifest protection is ambiguous.');
+  const contains=(n,lo,hi)=>(lo===undefined||n>=lo)&&(hi===undefined||n<hi);
+  if(contains(p.row-1,g.startRowIndex,g.endRowIndex)&&[1,11].some(c=>contains(c,g.startColumnIndex,g.endColumnIndex)))throw Error('Manifest target is protected; no move permitted.');
+ }
+}
+async function verifyPolicyAndProtection(p,ctx,readSheet,guard){
+ p=validatePlan(p,ctx);const base='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(p.sheetId);
+ guard();const policy=await readSheet(base+'?'+new URLSearchParams({ranges:"'Rules'!A2:B2",includeGridData:'true',fields:'sheets(properties(title),data(startRow,startColumn,rowData(values(userEnteredValue))))'}));guard();
+ if(!policyAllowed(policy))throw Error('Inventory Rules A2:B2 has not opted into approved file organization.');
+ const protection=await readSheet(base+'?'+new URLSearchParams({fields:'sheets(properties(sheetId,title),protectedRanges(range,namedRangeId))'}));guard();
+ protectedTarget(protection,p);
+}
+// The transport is injected and must not retry mutation calls. All URLs and bodies
+// are constructed here from a validated plan; no arbitrary write endpoint.
+function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate}){
+ const p=validatePlan(plan,ctx),q=requestPlan(p,ctx),journal=storageAdapter(storage,ctx,guard);
+ const read=()=>readObservation(p,ctx,readDrive,readSheet,guard);
+ return {...journal,guard,confirm,now,read,
+  async revalidate(){
+   await verifyGrants(ctx,readDrive,readSheet,guard);
+   await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+   const fresh=await revalidate();guard();return fresh;
+  },
+  async move(){
+   await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+   const {file,row}=await read();if(observe(p,file,row).status!=='observed-before')throw Error('Live move baseline changed.');
+   guard();await writeDrive(q.move);guard();
+  },
+  async sync(){
+   await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+   const raw=journal.load(),j=journalParse(raw,ctx),{file,row}=await read();
+   const seen=observe(p,file,row);
+   if(j?.phase!=='sheet-submitting'||JSON.stringify(j.plan)!==JSON.stringify(p)||seen.status!=='drive-only'||seen.version!==j.driveVersion)throw Error('Live synchronization baseline changed.');
+   guard();await writeSheet(q.sync);guard();
+  }
+ };
+}
+
+module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter};
