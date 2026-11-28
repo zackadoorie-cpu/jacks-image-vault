@@ -12668,7 +12668,24 @@ async function nativeMediaPost(route,body,signal){
      store.save(journalText({...j,phase:'synced',driveVersion:fresh.version},ctx),next);
      return {status:'synced'};
     }
-    return {validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet};
+    
+    
+    // Undo is a new, separately approved journaled reverse move. Never reverse
+    // an uncertain archived observation or skip intervening moves of the same ID.
+    function undoCandidate(raw,ctx,index){
+     const entries=historyParse(raw,ctx),e=entries[index];
+     if(!Number.isSafeInteger(index)||index<0||!e||e.status!=='observed-after'||e.journal.phase!=='synced'||e.version!==e.journal.driveVersion)throw Error('Only a verified synchronized move may be reversed.');
+     if(entries.slice(index+1).some(x=>x.journal.plan.fileId===e.journal.plan.fileId))throw Error('A later move exists for this file. Select the latest record.');
+     return e;
+    }
+    function undoPlan(raw,ctx,index,observed,catalog){
+     const e=undoCandidate(raw,ctx,index),p=e.journal.plan;
+     if(observed?.file?.version!==e.version||typeof observed.file.checksum!=='string'||observed.file.checksum.toLowerCase()!==p.checksum||
+     observed.sheet?.manifestRow!==p.row||observed.sheet.category!==p.after.L||observed.sheet.indexDerived!==true||
+     catalog?.manifestTabId!==p.manifestTabId||catalog.category!==p.before.L||!Number.isSafeInteger(catalog.evidenceRows)||catalog.evidenceRows<1)throw Error('Original or destination evidence changed; undo blocked.');
+     return validatePlan({...p,version:e.version,source:p.destination,destination:p.source,before:p.after,after:p.before,categoryEvidenceRows:catalog.evidenceRows},ctx);
+    }
+    return {validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet,undoCandidate,undoPlan};
   })();
   /* GENERATED AI MOVE TRANSACTION END */
   // Dedicated non-retrying move transport. Only descriptor builders supply mutation URLs.
@@ -13398,19 +13415,26 @@ async function nativeMediaPost(route,body,signal){
     const moveControls=document.createElement('div');
     moveControls.innerHTML='<label class="field-label">Destination (optional)<select class="field" data-ar="moveDestination"></select></label><button class="btn outline" type="button" data-ar="movePreview">Preview folder move (read-only)</button><pre data-ar="movePreviewText" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     const moveExecution=document.createElement('div');
-    moveExecution.innerHTML='<button class="btn primary" type="button" data-ar="moveApply">Move one file and sync inventory</button><details><summary>Move recovery</summary><p class="field-help">Check the live result. Archive a matching final state to unlock the next move, or explicitly reconcile a verified Drive-only result. No automatic retry or undo.</p><button class="btn outline" type="button" data-ar="moveObserve">Check saved move record</button><button class="btn outline" type="button" data-ar="moveArchive">Archive verified final state</button><button class="btn outline" type="button" data-ar="moveRepair">Reconcile inventory only</button><button class="btn outline" type="button" data-ar="moveHistory">Export move history</button><pre data-ar="moveReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>';
+    moveExecution.innerHTML='<button class="btn primary" type="button" data-ar="moveApply">Move one file and sync inventory</button><details><summary>Move recovery</summary><p class="field-help">Check the live result. Archive a matching final state to unlock the next move, or explicitly reconcile a verified Drive-only result. No automatic retry or undo.</p><button class="btn outline" type="button" data-ar="moveObserve">Check saved move record</button><button class="btn outline" type="button" data-ar="moveArchive">Archive verified final state</button><button class="btn outline" type="button" data-ar="moveRepair">Reconcile inventory only</button><button class="btn outline" type="button" data-ar="moveHistory">Export move history</button><label class="field-label">Verified move history<select class="field" data-ar="undoList"></select></label><button class="btn outline" type="button" data-ar="undoPreview">Preview reverse move</button><button class="btn primary" type="button" data-ar="undoApply">Approve reverse move</button><pre data-ar="undoText" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><pre data-ar="moveReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>';
     moveControls.append(moveExecution);
     destinationPanel.append(moveControls);
     el('category').closest('label').after(destinationPanel);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
-    let movePrepared=null,moveSeen=null;
+    let movePrepared=null,moveSeen=null,undoPrepared=null;
+    function clearUndo(){undoPrepared=null;el('undoText').textContent='';}
+    function refreshUndo(){
+      clearUndo();el('undoList').replaceChildren(new Option('Select a completed move',''));
+      try{check();const raw=localStorage.getItem(aiMoveTransaction.historyKey(ctx)),entries=aiMoveTransaction.historyParse(raw,ctx);
+        for(let i=entries.length-1;i>=0;i--){try{const e=aiMoveTransaction.undoCandidate(raw,ctx,i);el('undoList').append(new Option(e.journal.plan.name+' · '+e.journal.plan.destination.path+' → '+e.journal.plan.source.path,String(i)));}catch{}}
+      }catch(e){el('undoText').textContent=e.message;}
+    }
     function clearMovePreview(){movePrepared=null;el('movePreviewText').textContent='';}
     function moveJournal(){
       check();return aiMoveTransaction.journalParse(localStorage.getItem(aiMoveTransaction.storageKey(ctx)),ctx);
     }
     function showMoveJournal(){
-      moveSeen=null;
+      moveSeen=null;refreshUndo();
       try{const j=moveJournal();el('moveReceipt').textContent=j?j.phase+' · '+j.plan.name+'\n'+j.plan.source.path+' → '+j.plan.destination.path+'\nCheck live state before any further action.':'No saved move record.';}catch(e){el('moveReceipt').textContent=e.message;}
     }
     function resetMoveChoices(p=null){
@@ -13446,6 +13470,9 @@ async function nativeMediaPost(route,body,signal){
       el('moveArchive').disabled=busy||!ctx||moveSeen?.seen.status!=='observed-after';
       el('moveRepair').disabled=busy||!ctx||moveSeen?.seen.status!=='drive-only';
       el('moveHistory').disabled=busy||!ctx;
+      el('undoList').disabled=busy||!ctx||!journalClear;
+      el('undoPreview').disabled=busy||!ctx||!journalClear||el('undoList').value==='';
+      el('undoApply').disabled=busy||!ctx||!journalClear||!undoPrepared;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13518,6 +13545,58 @@ async function nativeMediaPost(route,body,signal){
             const seen=aiMoveTransaction.recoveryObservation(j,ctx,file,row);verify();
             moveSeen={raw,seen};
             el('moveReceipt').textContent=j.phase+' · '+j.plan.name+'\nObserved live state: '+seen.status+'\nDrive: '+seen.drive+' · Manifest: '+seen.sheet+'\nThis does not establish who made the changes. No changes made; journal retained.';
+            return;
+          }
+          if(action==='undoPreview'||action==='undoApply'){
+            if(moveJournal())throw Error('Resolve the active move journal first.');
+            const workspace={...ctx},hk=aiMoveTransaction.historyKey(workspace),raw=localStorage.getItem(hk);
+            if(el('undoList').value==='')throw Error('Select a verified move history entry.');
+            const index=Number(el('undoList').value),entry=aiMoveTransaction.undoCandidate(raw,workspace,index),original=entry.journal.plan;
+            if(!state.lastDiscoveryAt||state.discoveryError)throw Error('Refresh verified Drive folders and inventory first.');
+            const taxonomy=sortTaxonomy(state.folderSources,state.libraryRoots),source=taxonomy.find(f=>f.id===original.destination.id&&f.path===original.destination.path),dest=taxonomy.find(f=>f.id===original.source.id&&f.path===original.source.path);
+            if(!source||!dest||source.rootId!==dest.rootId)throw Error('Saved folder mappings changed.');
+            const item={id:original.fileId,name:original.name,mime:original.mime,size:original.size,folder:source.path,manifestRow:original.row};
+            const stamp=JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,taxonomy]);
+            const guard=()=>{check();if(t!==ticket||localStorage.getItem(hk)!==raw||el('undoList').value!==String(index)||state.discoveryError||JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,sortTaxonomy(state.folderSources,state.libraryRoots)])!==stamp)throw Error('Undo context changed. Preview again.');};
+            const inspect=async(readDrive,readSheet,write=false)=>{
+              guard();const observed=await sortMoveReadOnly(item,source,dest,taxonomy,workspace.sheetId,guard,url=>url.startsWith('https://sheets.googleapis.com/')?readSheet(url):readDrive(url));
+              if(write&&!observed.file.capabilityHints)throw Error('Reverse move capabilities not confirmed.');
+              const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,observed.sheet.category,guard,readSheet);
+              guard();return aiMoveTransaction.undoPlan(raw,workspace,index,observed,catalog);
+            };
+            if(action==='undoPreview'){
+              clearUndo();const plan=await inspect(url=>googleGet(url),url=>googleGet(url));
+              undoPrepared={raw,index,stamp,plan};
+              el('undoText').textContent='Reverse move preview only\n'+plan.name+'\n'+plan.source.path+' → '+plan.destination.path+'\nManifest B'+plan.row+': '+plan.before.B+' → '+plan.after.B+'\nManifest L'+plan.row+': '+plan.before.L+' → '+plan.after.L;
+              return;
+            }
+            const prepared=undoPrepared;
+            if(!prepared||prepared.raw!==raw||prepared.index!==index||prepared.stamp!==stamp)throw Error('Preview the reverse move first.');
+            const plan=prepared.plan;
+            if(state.renameBusy||state.smartBusy||state.sheetWriteBusy||state.catalogBusy)throw Error('Finish other active operations first.');
+            await aiMoveTransaction.verifyPolicyAndProtection(plan,workspace,url=>googleGet(url),guard);
+            if(!confirm('Request temporary Drive metadata and Sheet edit permissions for this one reverse move? No deletion or content changes.'))return;
+            state.renameBusy=true;state.smartBusy=true;state.sheetWriteBusy=true;
+            let driveToken='',sheetToken='';
+            try{
+              driveToken=await driveRenameAuthorize('smartRenameDesktop');guard();
+              sheetToken=await sheetWriteAuthorize('smartSheetDesktop');guard();
+              const readDrive=url=>aiMoveTransport(url,driveToken),readSheet=url=>aiMoveTransport(url,sheetToken);
+              const adapter=aiMoveTransaction.liveAdapter(plan,workspace,{storage:localStorage,guard,now:()=>Date.now(),
+                confirm:()=>confirm('FINAL UNDO APPROVAL: Return "'+plan.name+'" to '+plan.destination.path+' and restore the original Manifest B/L values? A separate recovery record will be retained.'),
+                readDrive,readSheet,writeDrive:q=>aiMoveTransport(q.url,driveToken,q),writeSheet:q=>aiMoveTransport(q.url,sheetToken,q),
+                revalidate:()=>inspect(readDrive,readSheet,true),
+                revalidateSync:async()=>{
+                  const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,plan.before.L,guard,readSheet);
+                  if(catalog.manifestTabId!==plan.manifestTabId||catalog.category!==plan.after.L||catalog.evidenceRows!==plan.categoryEvidenceRows)throw Error('Original category evidence changed.');
+                  const chain=sortMoveFolderChain(dest,taxonomy),live=[];
+                  for(const folder of chain){guard();live.push(await readDrive('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(folder.id)+'?'+new URLSearchParams({fields:'id,name,mimeType,parents,trashed,ownedByMe,shared,driveId',supportsAllDrives:'true'})));guard();}
+                  sortMoveFolderCheck(chain,live);
+                }});
+              const result=await aiMoveTransaction.execute(plan,workspace,adapter);
+              if(result.status==='synced'){showMoveJournal();clearMovePreview();el('undoText').textContent='Reverse move verified. Check and archive its new recovery record before proceeding.';}
+              else el('undoText').textContent='Cancelled. No changes submitted.';
+            }finally{driveToken='';sheetToken='';state.renameBusy=false;state.smartBusy=false;state.sheetWriteBusy=false;}
             return;
           }
           if(action==='moveHistory'){
@@ -13791,11 +13870,11 @@ async function nativeMediaPost(route,body,signal){
             refresh(p.id);el('status').textContent='Individual owner review saved locally. Add this item to a batch preview.';return;
           }
         });
-      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';if(['moveApply','moveObserve','moveArchive','moveRepair','moveHistory'].includes(action)&&t===ticket){clearMovePreview();el('movePreviewText').textContent='Move operation stopped: '+e.message+' Check saved move record; never retry blindly.';showMoveJournal();}}
+      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';if(['moveApply','moveObserve','moveArchive','moveRepair','moveHistory','undoPreview','undoApply'].includes(action)&&t===ticket){clearMovePreview();el('movePreviewText').textContent='Move operation stopped: '+e.message+' Check saved move record; never retry blindly.';showMoveJournal();}}
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;moveSeen=null;el('folderSuggestion').textContent='';el('moveReceipt').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;moveSeen=null;clearUndo();el('undoList').replaceChildren();el('folderSuggestion').textContent='';el('moveReceipt').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -13808,7 +13887,8 @@ async function nativeMediaPost(route,body,signal){
     el('attest').addEventListener('change',controls);
     el('moveDestination').addEventListener('change',()=>{clearMovePreview();controls();});
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview','moveApply','moveObserve','moveArchive','moveRepair','moveHistory'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview','moveApply','moveObserve','moveArchive','moveRepair','moveHistory','undoPreview','undoApply'])el(n).addEventListener('click',()=>void run(n));
+    el('undoList').addEventListener('change',()=>{clearUndo();controls();});
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
