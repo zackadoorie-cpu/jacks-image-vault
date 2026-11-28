@@ -13013,6 +13013,9 @@ async function nativeMediaPost(route,body,signal){
     const advancedSort=document.createElement('details');
     advancedSort.innerHTML='<summary>Advanced organization tools</summary><p class="field-help">Optional saved classification rules, local sorting decisions, fixed albums and move-readiness diagnostics. Existing rules and decisions are preserved.</p><button class="btn outline" type="button" data-ar="advancedSort">Open advanced sorting</button>';
     dlg.append(advancedSort);
+    const destinationPanel=document.createElement('section');
+    destinationPanel.innerHTML='<h3>Suggested folder</h3><p class="field-help">Optional paid Gemini request using owner-reviewed description/tags and existing same-root relative folder labels. No image upload. No file move.</p><div class="dialog-actions"><button class="btn outline" type="button" data-ar="suggestFolder">Suggest folder (paid)</button></div><p data-ar="folderSuggestion" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>';
+    el('category').closest('label').after(destinationPanel);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
     const key=()=> 'jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId;
@@ -13031,6 +13034,7 @@ async function nativeMediaPost(route,body,signal){
       el('stageMeta').disabled=busy||!verifiedBatch||verifiedBatch.length>10||verifiedBatch.some(x=>x.fields.filename);
       el('stageNames').disabled=busy||!verifiedBatch||verifiedBatch.length>AI_RENAME_BATCH_LIMIT||verifiedBatch.some(x=>!x.fields.filename||x.fields.description||x.fields.tags);
       el('advancedSort').disabled=busy||!sortingOpen;
+      el('suggestFolder').disabled=busy||!opened||!ctx;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13069,7 +13073,7 @@ async function nativeMediaPost(route,body,signal){
       refreshReceipts(el('receiptList').value);controls();
     }
     function showItem(){
-      clearImage();opened=current();const p=opened,ev=evidence().find(x=>x.id===p.id&&x.snapshot===aiApprovalSnapshot(p));
+      clearImage();el('folderSuggestion').textContent='';opened=current();const p=opened,ev=evidence().find(x=>x.id===p.id&&x.snapshot===aiApprovalSnapshot(p));
       el('source').textContent=p.original+'\n'+p.folder+'\n'+p.model+' · '+new Date(p.at).toLocaleString()+'\nDrive version '+p.version+' · Manifest row '+p.row;
       el('before').textContent='Existing description: '+(p.note?.description??p.before.description)+'\nExisting tags: '+(p.note?.tags??p.before.tags)+'\nExisting Sheet status: '+p.before.review+(p.note?'\nLocal status: '+p.note.status:'');
       el('name').value=p.filename;el('desc').value=p.description;el('tags').value=p.tags;el('category').value=p.category;
@@ -13095,6 +13099,27 @@ async function nativeMediaPost(route,body,signal){
       try{
         await locked(async()=>{
           check();
+          if(action==='suggestFolder'){
+            el('folderSuggestion').textContent='';
+            const p=current(),e=evidence().find(x=>x.id===p.id),item=state.images.find(x=>x.id===p.id);
+            if(JSON.stringify(edited(p))!==JSON.stringify(p))throw Error('Save and review draft edits before requesting a folder.');
+            if(!state.lastDiscoveryAt||state.discoveryError)throw Error('Verify Drive folder discovery first.');
+            const taxonomy=sortTaxonomy(state.folderSources,state.libraryRoots),input=aiDestinationInput(p,e,item,taxonomy);
+            const stamp=JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,taxonomy,e,input]);
+            const guard=()=>{
+              check();if(t!==ticket||!same(p)||!state.lastDiscoveryAt||state.discoveryError||JSON.stringify(edited(p))!==JSON.stringify(p))throw Error('Review changed; suggestion discarded.');
+              const now=sortTaxonomy(state.folderSources,state.libraryRoots),ev=evidence().find(x=>x.id===p.id),next=aiDestinationInput(p,ev,state.images.find(x=>x.id===p.id),now);
+              if(JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,now,ev,next])!==stamp)throw Error('Folder or review evidence changed; suggestion discarded.');
+            };
+            if(!confirm('Send this reviewed text and '+input.payload.folders.length+' relative folder labels to Gemini? One paid request, existing $8 monthly app estimate cap applies. No image, Drive IDs or file writes.\n\nDescription: '+input.payload.description+'\nTags: '+input.payload.tags+'\n\nFolder labels:\n'+input.payload.folders.join('\n')))return;
+            el('folderSuggestion').textContent='Checking live source and reviewed metadata…';
+            await liveCheck(p,t);guard();
+            const data=await aiDestinationCall(input.payload,guard);guard();
+            await liveCheck(p,t);guard();
+            const result=aiDestinationResult(data.destination,input.candidates);
+            el('folderSuggestion').textContent=(result.folder?'Suggested destination: '+result.folder.path:'No clear match; keep current folder.')+'\n'+result.reason+'\nAI suggestion only; not saved or approved. No files moved.'+(Number.isFinite(data.spentNanoUSD)?'\nEstimated monthly app spend: $'+(data.spentNanoUSD/1e9).toFixed(4):'');
+            return;
+          }
           if(action==='observeReceipt'||action==='resolveReceipt'){
             const verify=()=>{check();if(t!==ticket||state.sheetWriteBusy||state.renameBusy||state.smartBusy)throw Error('Approval or recovery context changed.');};
             verify();
@@ -13222,11 +13247,11 @@ async function nativeMediaPost(route,body,signal){
             refresh(p.id);el('status').textContent='Individual owner review saved locally. Add this item to a batch preview.';return;
           }
         });
-      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();}
+      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';}
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -13235,10 +13260,10 @@ async function nativeMediaPost(route,body,signal){
     el('limit').addEventListener('change',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('list').addEventListener('change',()=>safe(showItem));
     for(const [n,d] of [['prev',-1],['next',1]])el(n).addEventListener('click',()=>safe(()=>{el('list').selectedIndex=Math.max(0,Math.min(el('list').options.length-1,el('list').selectedIndex+d));showItem();}));
-    for(const n of editable)el(n).addEventListener('input',()=>{el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
+    for(const n of editable)el(n).addEventListener('input',()=>{el('folderSuggestion').textContent='';el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
     el('attest').addEventListener('change',controls);
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
@@ -13252,6 +13277,36 @@ async function nativeMediaPost(route,body,signal){
       refresh(p.id);
     }));
     controls();
+  }
+
+  // Classify owner-attested metadata only. Send relative labels, never Drive IDs or images.
+  function aiDestinationInput(p,e,item,taxonomy){
+    if(!e||e.id!==p.id||aiApprovalStatus(p,item,e)!=='attested')throw Error('Save current individual owner review first.');
+    const fields=aiApprovalEvidence(p,e.fields,e.at).fields;
+    const description=fields.description?p.description.trim():'',tags=fields.tags?p.tags.trim():'';
+    if(!description&&!tags)throw Error('Review and select description or tags first.');
+    const source=taxonomy.filter(f=>f.path===p.folder);
+    if(source.length!==1)throw Error('Current folder is not uniquely mapped; verify Drive folders.');
+    const candidates=taxonomy.filter(f=>f.rootId===source[0].rootId&&f.id!==source[0].id);
+    if(!candidates.length||candidates.length>40)throw Error('Need 1–40 existing same-root destination folders. Larger taxonomies require a later scoped workflow.');
+    const labels=candidates.map(f=>f.path.slice(f.rootPath.length+1));
+    if(labels.some(x=>!x||Array.from(x).length>160||/[\u0000-\u001f\u007f]/.test(x))||new Set(labels.map(x=>x.toLowerCase())).size!==labels.length)throw Error('Folder labels are ambiguous or exceed the supported limit.');
+    return {source:source[0],candidates,payload:{description,tags,folders:labels}};
+  }
+  function aiDestinationResult(result,candidates){
+    if(!result||!Number.isInteger(result.choice)||result.choice<0||result.choice>candidates.length||typeof result.reason!=='string'||!result.reason.trim()||Array.from(result.reason).length>240||/[\u0000-\u001f\u007f]/.test(result.reason))throw Error('Invalid AI destination response.');
+    return {folder:result.choice===0?null:candidates[result.choice-1],reason:result.reason};
+  }
+  async function aiDestinationCall(payload,guard){
+    guard();
+    const res=await fetch('/__vault_update/status',{cache:'no-store'});
+    if(!res.ok)throw Error('Install the matching Windows executable.');
+    const status=await res.json();guard();
+    if(nativeVersionCompare(status.builtinVersion,'3.2.1')===null||nativeVersionCompare(status.builtinVersion,'3.2.1')<0||!status.nonce)throw Error('Folder suggestions require Windows engine 3.2.1 or newer, not only the UI patch.');
+    const response=await fetch('/__vault_gemini',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Vault-Nonce':status.nonce},body:JSON.stringify({Action:'destination',Consent:true,Destination:payload})});
+    const data=await response.json();guard();
+    if(!response.ok)throw Error(data.error||'Gemini request failed; no automatic retry.');
+    return data;
   }
 
   // Optional AI panel: read-only inspection and local proposal handoff.
