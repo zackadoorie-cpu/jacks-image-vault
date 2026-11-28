@@ -9139,7 +9139,7 @@
     renderSheetWrite();
     let submitted=false,receipt=null;
     try{
-      if(ai){aiMetadataReady(ctx);for(const plan of plans)aiMetadataCheckPlan(plan,ctx,epoch);}
+      if(ai){aiMetadataReady(ctx,plans);for(const plan of plans)aiMetadataCheckPlan(plan,ctx,epoch);}
       // A verified approval gets a separate, bounded undo record for EACH
       // exact Manifest row. Reject unsafe/oversized snapshots before any POST.
       const undoSnapshots=plans.map(plan=>sheetApproval.sheetUndoSnapshot(plan));
@@ -9162,7 +9162,7 @@
         const item=state.images.find(x=>x.id===plan.fileId);
         if(!item||item.manifestRow!==plan.row)
           throw new Error('Manifest row mapping changed for '+plan.name+'. Re-stage from the live inventory.');
-        const live=await sheetWriteReadRow(plan.row,writeToken);
+        const live=ai?(await aiMetadataReadExactRows([plan.row],tabID,ctx,writeToken))[0]:await sheetWriteReadRow(plan.row,writeToken);
         const note=ai?await aiMetadataCheckLive(plan,live,ctx,epoch):state.reviewEdits.get(plan.fileId);
         const result=sheetApproval.sheetApprovalCheck(plan,live,note,ctx);
         if(!result.ok)throw new Error(plan.name+': '+result.reason);
@@ -9174,7 +9174,7 @@
       // Confirmation can remain open while another collaborator edits. Re-read
       // once more immediately before submitting. Sheets has no atomic CAS.
       for(const plan of plans){
-        const live=await sheetWriteReadRow(plan.row,writeToken);
+        const live=ai?(await aiMetadataReadExactRows([plan.row],tabID,ctx,writeToken))[0]:await sheetWriteReadRow(plan.row,writeToken);
         const note=ai?await aiMetadataCheckLive(plan,live,ctx,epoch):state.reviewEdits.get(plan.fileId);
         const check=sheetApproval.sheetApprovalCheck(plan,live,note,ctx);
         if(!check.ok)throw new Error('Changed during confirmation: '+plan.name+' · '+check.reason);
@@ -9184,8 +9184,8 @@
       const update=sheetApproval.sheetApprovalRequests(plans,tabID);
       if(ai){
         for(const plan of plans)aiMetadataCheckPlan(plan,ctx,epoch);
-        receipt={id:crypto.randomUUID(),status:'pending',at:Date.now(),changes:undoSnapshots};
-        aiMetadataStoreReceipts(ctx,[...aiMetadataReady(ctx),receipt]);
+        receipt={id:crypto.randomUUID(),status:'pending',at:Date.now(),tabID,changes:undoSnapshots};
+        aiMetadataStoreReceipts(ctx,[...aiMetadataReady(ctx,plans),receipt]);
       }
       const url='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(ctx.sheetId)+':batchUpdate';
       // Once a request leaves this app, even a network error cannot prove the
@@ -9194,14 +9194,15 @@
       const result=await sheetWriteFetch(url,writeToken,{method:'POST',payload:update});
       if(!Array.isArray(result.replies)||result.replies.length!==update.requests.length)
         throw new Error('Google did not confirm all update requests; inspect the Sheet before retrying.');
-      for(const plan of plans){
-        const live=await sheetWriteReadRow(plan.row,writeToken);
+      const exactReadback=ai?await aiMetadataReadExactRows(plans.map(p=>p.row),tabID,ctx,writeToken):null;
+      for(const [index,plan] of plans.entries()){
+        const live=ai?exactReadback[index]:await sheetWriteReadRow(plan.row,writeToken);
         if(live.fileId!==plan.fileId||
           live.description!==plan.after.description||
           live.tags!==plan.after.tags||live.review!==plan.after.review)
           throw new Error('Read-back verification differed for '+plan.name+'. Inspect the live Manifest before retrying.');
       }
-      if(epoch!==state.authEpoch||!state.connected)return;
+      if(epoch!==state.authEpoch||!state.connected||state.driveIdentity!==ctx.account||state.config.sheetId!==ctx.sheetId)return;
       for(const plan of plans){
         for(const arr of [state.images,state.inventory]){
           const item=arr.find(x=>x.id===plan.fileId);
@@ -12183,7 +12184,7 @@ async function nativeMediaPost(route,body,signal){
     if(!o||o.schema!==1||o.account!==ctx.account||o.sheetId!==ctx.sheetId||!Array.isArray(o.items)||o.items.length>100)throw Error('Invalid AI metadata receipt workspace.');
     const seen=new Set();
     return o.items.map(r=>{
-      if(!r||typeof r.id!=='string'||!/^[a-f0-9-]{36}$/.test(r.id)||seen.has(r.id)||!['pending','verified'].includes(r.status)||!Number.isSafeInteger(r.at)||r.at<1||!Array.isArray(r.changes)||r.changes.length<1||r.changes.length>10)throw Error('Invalid AI metadata receipt.');
+      if(!r||typeof r.id!=='string'||!/^[a-f0-9-]{36}$/.test(r.id)||seen.has(r.id)||!['pending','verified','matched-after','matched-before'].includes(r.status)||!Number.isSafeInteger(r.at)||r.at<1||!Array.isArray(r.changes)||r.changes.length<1||r.changes.length>10)throw Error('Invalid AI metadata receipt.');
       seen.add(r.id);
       const ids=new Set(),rows=new Set();
       const changes=r.changes.map(c=>{
@@ -12197,8 +12198,55 @@ async function nativeMediaPost(route,body,signal){
         }
         return clean;
       });
-      return {id:r.id,status:r.status,at:r.at,changes};
+      if(!Number.isSafeInteger(r.tabID)||r.tabID<0)throw Error('Receipt needs its exact Manifest tab ID.');
+      const resolved=r.status==='matched-after'||r.status==='matched-before';
+      if(resolved&&(!Number.isSafeInteger(r.resolvedAt)||r.resolvedAt<r.at))throw Error('Invalid recovery timestamp.');
+      return {id:r.id,status:r.status,at:r.at,tabID:r.tabID,changes,...(resolved?{resolvedAt:r.resolvedAt}:{})};
     });
+  }
+  // Typed user-entered values prevent numeric/boolean/formula coercion from
+  // accidentally passing a text-only approval or recovery comparison.
+  function aiMetadataGridRows(data,rows,tabID){
+    if(!Number.isSafeInteger(tabID)||tabID<0||!Array.isArray(rows)||!rows.length||rows.length>10||new Set(rows).size!==rows.length||rows.some(r=>!aiReviewRow(r)))throw Error('Invalid exact metadata row request.');
+    if(!Array.isArray(data?.sheets)||data.sheets.length!==1)throw Error('Manifest tab could not be uniquely verified.');
+    const tab=data.sheets[0];
+    if(tab.properties?.title!=='Manifest'||tab.properties?.sheetId!==tabID||!Array.isArray(tab.data)||tab.data.length!==rows.length)throw Error('Manifest tab or ranges changed.');
+    const out=new Map();
+    for(const g of tab.data){
+      const row=g.startRow+1;
+      if(!rows.includes(row)||out.has(row)||g.startColumn!==3||!Array.isArray(g.rowData)||g.rowData.length!==1||!Array.isArray(g.rowData[0].values)||g.rowData[0].values.length>17)throw Error('Manifest grid coordinates changed.');
+      const cells=g.rowData[0].values;
+      const textAt=i=>{
+        const v=cells[i]?.userEnteredValue;
+        if(v===undefined||v===null||Object.keys(v).length===0)return '';
+        if(Object.keys(v).length!==1||typeof v.stringValue!=='string'||v.stringValue.startsWith('='))throw Error('Non-text or formula-like Manifest value; manual verification required.');
+        return v.stringValue;
+      };
+      out.set(row,{fileId:textAt(0),description:textAt(9),tags:textAt(10),review:textAt(16)});
+    }
+    return rows.map(r=>out.get(r));
+  }
+  function aiMetadataObserve(receipt,live){
+    if(!receipt||receipt.status!=='pending'||!Array.isArray(live)||live.length!==receipt.changes.length)throw Error('Incomplete pending receipt observation.');
+    const fields=['description','tags','review'];
+    const rows=receipt.changes.map((c,i)=>{
+      const r=live[i];
+      const valid=r&&r.fileId===c.fileId&&fields.every(k=>typeof r[k]==='string'&&!r[k].startsWith('='));
+      const before=valid&&fields.every(k=>r[k]===c.before[k]),after=valid&&fields.every(k=>r[k]===c.after[k]);
+      const status=before&&after?'conflict':after?'after':before?'before':'conflict';
+      return {row:c.row,fileId:c.fileId,status,live:r||null,before:c.before,after:c.after};
+    });
+    return {status:rows.every(r=>r.status==='after')?'matched-after':rows.every(r=>r.status==='before')?'matched-before':'conflict',rows};
+  }
+  function aiMetadataResolve(receipt,first,second,at){
+    if(!first||!second||first.status==='conflict'||JSON.stringify(first)!==JSON.stringify(second)||!Number.isSafeInteger(at)||at<receipt.at)throw Error('Observation changed or contains conflicts. Receipt remains pending.');
+    if(!['matched-before','matched-after'].includes(first.status)||receipt.status!=='pending')throw Error('Invalid receipt recovery.');
+    return {...receipt,status:first.status,resolvedAt:at};
+  }
+  function aiMetadataRequireFreshEvidence(receipts,plans){
+    for(const p of plans)for(const r of receipts){
+      if(r.status==='matched-before'&&r.changes.some(c=>c.fileId===p.fileId)&&p.aiEvidence.at<=r.resolvedAt)throw Error('A recovered unchanged row requires fresh individual review evidence before another approval.');
+    }
   }
   function aiReviewWorkspace(){
     const ctx=state.connected?activityContext():null;
@@ -12220,6 +12268,19 @@ async function nativeMediaPost(route,body,signal){
     aiReviewWrite(ctx,items);
   }
 
+  async function aiMetadataReadExactRows(rows,tabID,ctx,token){
+    const params=new URLSearchParams({includeGridData:'true',fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue)))'});
+    rows.forEach(row=>params.append('ranges',"'Manifest'!D"+row+':T'+row));
+    const url='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(ctx.sheetId)+'?'+params;
+    return aiMetadataGridRows(await sheetWriteFetch(url,token),rows,tabID);
+  }
+  async function aiMetadataObserveReceipt(receipt,ctx,check){
+    check();
+    const live=await aiMetadataReadExactRows(receipt.changes.map(c=>c.row),receipt.tabID,ctx,state.accessToken);
+    check();
+    if(JSON.stringify(aiMetadataReceipts(ctx).find(r=>r.id===receipt.id))!==JSON.stringify(receipt))throw Error('Receipt changed in another window. Reload recovery.');
+    return aiMetadataObserve(receipt,live);
+  }
   function aiMetadataReceipts(ctx){return aiMetadataReceiptParse(localStorage.getItem('jack-vault-ai-meta-receipts-v1-'+ctx.account+'-'+ctx.sheetId),ctx);}
   function aiMetadataStoreReceipts(ctx,items){
     const now=aiReviewWorkspace();
@@ -12228,10 +12289,11 @@ async function nativeMediaPost(route,body,signal){
     aiMetadataReceiptParse(raw,ctx);
     localStorage.setItem('jack-vault-ai-meta-receipts-v1-'+ctx.account+'-'+ctx.sheetId,raw);
   }
-  function aiMetadataReady(ctx){
+  function aiMetadataReady(ctx,plans=[]){
     const items=aiMetadataReceipts(ctx);
-    if(items.some(r=>r.status==='pending'))throw Error('An earlier AI metadata write needs manual verification. Export its receipt in AI Review; no further AI batch is allowed.');
+    if(items.some(r=>r.status==='pending'))throw Error('An earlier AI metadata write needs recovery. Open AI Review → Metadata receipt recovery; no further AI batch is allowed.');
     if(items.length>=100)throw Error('AI metadata receipt history full. Export it; no automatic history deletion.');
+    aiMetadataRequireFreshEvidence(items,plans);
     return items;
   }
   function aiMetadataCheckContext(ctx,epoch){
@@ -12266,11 +12328,11 @@ async function nativeMediaPost(route,body,signal){
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
     const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='AI Review';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog';dlg.setAttribute('aria-label','AI Review workspace');dlg.style.width='min(1100px,94vw)';dlg.style.maxWidth='94vw';
-    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">AI · OWNER REVIEW</p><h2>AI Review workspace</h2></div><button class="icon-button" type="button" data-ar="close" aria-label="Close">×</button></div><p class="dialog-copy">Review each original and choose the exact fields to approve for a batch preview. Metadata-only selections can be staged in Sheet Approvals (maximum 10). Filename approval remains separate.</p><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"><label class="field-label">Find proposal<input class="field" data-ar="search" placeholder="Filename or folder"></label><label class="field-label">Status<select class="field" data-ar="filter"><option value="all">All</option><option value="pending">Pending</option><option value="attested">Owner reviewed locally</option><option value="stale">Stale</option><option value="blocked">Blocked</option></select></label><label class="field-label">Preview limit<select class="field" data-ar="limit"><option>5</option><option selected>10</option><option>25</option></select></label></div><p data-ar="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:18px"><div><label class="field-label">Proposals<select data-ar="list" class="field" size="10" style="width:100%;height:auto;min-height:180px"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="prev" type="button">Previous</button><button class="btn outline" data-ar="next" type="button">Next</button></div><p data-ar="selected"></p><button class="btn outline" data-ar="toggle" type="button">Add reviewed item to preview</button><button class="btn outline" data-ar="clear" type="button">Clear selection</button></div><div><p data-ar="source" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><img data-ar="image" alt="Verified source preview" style="display:none;max-width:100%;max-height:320px;object-fit:contain"><button class="btn outline" data-ar="load" type="button">Load original for review</button><p data-ar="before" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ar="name" maxlength="96"></label><label><input type="checkbox" data-ar="useName"> Include filename</label><label class="field-label">Proposed description<textarea class="field" data-ar="desc" rows="3" maxlength="2000"></textarea></label><label><input type="checkbox" data-ar="useDesc"> Include description</label><label class="field-label">Proposed tags<input class="field" data-ar="tags" maxlength="400"></label><label><input type="checkbox" data-ar="useTags"> Include tags</label><label class="field-label">Category (local only)<select class="field" data-ar="category"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><label><input type="checkbox" data-ar="attest"> I inspected this image and checked the selected fields, including any existing values they would replace.</label><div class="dialog-actions"><button class="btn outline" data-ar="save" type="button">Save draft edits</button><button class="btn primary" data-ar="review" type="button">Save individual review evidence</button><button class="btn outline" data-ar="revoke" type="button">Revoke review evidence</button></div></div></div><hr><button class="btn primary" data-ar="preview" type="button">Verify selected batch (read-only)</button><button class="btn outline" data-ar="stageMeta" type="button" disabled>Stage verified metadata batch</button><button class="btn outline" data-ar="export" type="button">Export review evidence</button><button class="btn outline" data-ar="receipts" type="button">Export metadata receipts</button><p data-ar="receiptStatus" class="field-help"></p><pre data-ar="diff" style="max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">AI · OWNER REVIEW</p><h2>AI Review workspace</h2></div><button class="icon-button" type="button" data-ar="close" aria-label="Close">×</button></div><p class="dialog-copy">Review each original and choose the exact fields to approve for a batch preview. Metadata-only selections can be staged in Sheet Approvals (maximum 10). Filename approval remains separate.</p><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"><label class="field-label">Find proposal<input class="field" data-ar="search" placeholder="Filename or folder"></label><label class="field-label">Status<select class="field" data-ar="filter"><option value="all">All</option><option value="pending">Pending</option><option value="attested">Owner reviewed locally</option><option value="stale">Stale</option><option value="blocked">Blocked</option></select></label><label class="field-label">Preview limit<select class="field" data-ar="limit"><option>5</option><option selected>10</option><option>25</option></select></label></div><p data-ar="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:18px"><div><label class="field-label">Proposals<select data-ar="list" class="field" size="10" style="width:100%;height:auto;min-height:180px"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="prev" type="button">Previous</button><button class="btn outline" data-ar="next" type="button">Next</button></div><p data-ar="selected"></p><button class="btn outline" data-ar="toggle" type="button">Add reviewed item to preview</button><button class="btn outline" data-ar="clear" type="button">Clear selection</button></div><div><p data-ar="source" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><img data-ar="image" alt="Verified source preview" style="display:none;max-width:100%;max-height:320px;object-fit:contain"><button class="btn outline" data-ar="load" type="button">Load original for review</button><p data-ar="before" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ar="name" maxlength="96"></label><label><input type="checkbox" data-ar="useName"> Include filename</label><label class="field-label">Proposed description<textarea class="field" data-ar="desc" rows="3" maxlength="2000"></textarea></label><label><input type="checkbox" data-ar="useDesc"> Include description</label><label class="field-label">Proposed tags<input class="field" data-ar="tags" maxlength="400"></label><label><input type="checkbox" data-ar="useTags"> Include tags</label><label class="field-label">Category (local only)<select class="field" data-ar="category"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><label><input type="checkbox" data-ar="attest"> I inspected this image and checked the selected fields, including any existing values they would replace.</label><div class="dialog-actions"><button class="btn outline" data-ar="save" type="button">Save draft edits</button><button class="btn primary" data-ar="review" type="button">Save individual review evidence</button><button class="btn outline" data-ar="revoke" type="button">Revoke review evidence</button></div></div></div><hr><button class="btn primary" data-ar="preview" type="button">Verify selected batch (read-only)</button><button class="btn outline" data-ar="stageMeta" type="button" disabled>Stage verified metadata batch</button><button class="btn outline" data-ar="export" type="button">Export review evidence</button><button class="btn outline" data-ar="receipts" type="button">Export metadata receipts</button><details open><summary>Metadata receipt recovery</summary><p class="field-help">Inspect uncertain submissions using read-only Sheet checks. Matching values do not prove who wrote them. Mixed or conflicting rows remain blocked. No automatic retry, restore or new undo record.</p><label class="field-label">Saved receipt<select class="field" data-ar="receiptList"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="observeReceipt" type="button">Check live receipt</button><button class="btn outline" data-ar="resolveReceipt" type="button" disabled>Record observed match</button></div><p data-ar="receiptStatus" role="status" class="field-help"></p><pre data-ar="receiptDiff" style="max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre></details><pre data-ar="diff" style="max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-ar="'+n+'"]');
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
-    let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null;
+    let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
     const key=()=> 'jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId;
     const check=()=>{const now=aiReviewWorkspace();if(!dlg.open||!ctx||epoch!==state.authEpoch||now.account!==ctx.account||now.sheetId!==ctx.sheetId)throw Error('Workspace changed. Reopen AI Review.');};
     const evidence=()=>{check();return aiApprovalParse(localStorage.getItem(key()),ctx);};
@@ -12286,8 +12348,26 @@ async function nativeMediaPost(route,body,signal){
       el('preview').disabled=busy||!selection.size;
       el('stageMeta').disabled=busy||!verifiedBatch||verifiedBatch.length>10||verifiedBatch.some(x=>x.fields.filename);
       el('receipts').disabled=busy||!ctx;
+      el('receiptList').disabled=busy||!ctx;
+      el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
+      el('resolveReceipt').disabled=busy||!receiptObservation||receiptObservation.observation.status==='conflict'||el('receiptList').value!==receiptObservation.receipt.id;
       el('selected').textContent=selection.size+' selected / '+el('limit').value+' maximum';
       el('toggle').textContent=opened&&selection.has(opened.id)?'Remove from batch preview':'Add reviewed item to preview';
+    }
+    function refreshReceipts(preferred=''){
+      receiptObservation=null;el('receiptDiff').textContent='';el('receiptList').replaceChildren(new Option('Select a receipt',''));
+      try{
+        const receipts=aiMetadataReceipts(ctx);
+        for(const r of receipts.slice().reverse())el('receiptList').append(new Option(new Date(r.at).toLocaleString()+' · '+r.status+' · '+r.changes.length+' row(s)',r.id));
+        const selected=receipts.find(r=>r.id===preferred)||receipts.find(r=>r.status==='pending');
+        if(selected)el('receiptList').value=selected.id;
+        el('receiptStatus').textContent=receipts.length+' saved receipts · '+receipts.filter(r=>r.status==='pending').length+' unresolved.';
+      }catch(e){el('receiptStatus').textContent=e.message;}
+      controls();
+    }
+    function showReceipt(r,observation){
+      el('receiptDiff').textContent='Receipt '+r.id+' · '+r.status+'\n'+(observation?observation.rows.map(x=>'Row '+x.row+' · '+x.fileId+' · '+x.status+'\n'+JSON.stringify({before:x.before,live:x.live,proposed:x.after},null,2)).join('\n\n'):JSON.stringify(r.changes,null,2));
+      el('receiptStatus').textContent=observation?(observation.status==='conflict'?'Mixed or conflicting rows. Receipt stays pending. Inspect the exact rows in Sheets and resolve manually before checking again.':observation.status==='matched-after'?'All observed values match the proposal. This does not establish who wrote them.':'All observed values match the original. This does not prove the earlier request never ran.'):r.status;
     }
     function statusFor(p,ev){return aiApprovalStatus(p,state.images.find(i=>i.id===p.id),ev.find(x=>x.id===p.id));}
     function refresh(preferred=''){
@@ -12302,7 +12382,7 @@ async function nativeMediaPost(route,body,signal){
       else if(el('list').options.length)el('list').selectedIndex=0;
       el('status').textContent=all.length+' saved proposals · '+all.filter(p=>statusFor(p,ev)==='attested').length+' locally reviewed. Status is preliminary until live verification.';
       if(el('list').value)showItem();
-      controls();
+      refreshReceipts(el('receiptList').value);controls();
     }
     function showItem(){
       clearImage();opened=current();const p=opened,ev=evidence().find(x=>x.id===p.id&&x.snapshot===aiApprovalSnapshot(p));
@@ -12331,6 +12411,42 @@ async function nativeMediaPost(route,body,signal){
       try{
         await locked(async()=>{
           check();
+          if(action==='observeReceipt'||action==='resolveReceipt'){
+            const verify=()=>{check();if(t!==ticket||state.sheetWriteBusy||state.renameBusy||state.smartBusy)throw Error('Approval or recovery context changed.');};
+            verify();
+            const receipt=aiMetadataReceipts(ctx).find(r=>r.id===el('receiptList').value);
+            if(!receipt)throw Error('Select a receipt.');
+            if(action==='observeReceipt'){
+              receiptObservation=null;
+              if(receipt.status!=='pending'){showReceipt(receipt,null);return;}
+              const observation=await aiMetadataObserveReceipt(receipt,ctx,verify);
+              receiptObservation={receipt,observation};showReceipt(receipt,observation);return;
+            }
+            const prev=receiptObservation;
+            if(!prev||JSON.stringify(prev.receipt)!==JSON.stringify(receipt)||prev.observation.status==='conflict')throw Error('Check the pending receipt first.');
+            const message=prev.observation.status==='matched-after'?'Record that all live values currently match the proposed values? This is not proof our request wrote them and creates no new undo entry.':'Record that all live values currently match the original values? This does not prove the earlier request never executed. Any later attempt requires fresh individual review and separate approval.';
+            if(!confirm(message+' No cloud changes will be made.'))return;
+            const observation=await aiMetadataObserveReceipt(receipt,ctx,verify);
+            const resolved=aiMetadataResolve(receipt,prev.observation,observation,Date.now());
+            verify();
+            const receipts=aiMetadataReceipts(ctx);
+            if(JSON.stringify(receipts.find(r=>r.id===receipt.id))!==JSON.stringify(receipt))throw Error('Receipt changed; recovery not saved.');
+            aiMetadataStoreReceipts(ctx,receipts.map(r=>r.id===receipt.id?resolved:r));
+            for(const c of receipt.changes){
+              if(state.sheetWriteStaged.get(c.fileId)?.aiEvidence)state.sheetWriteStaged.delete(c.fileId);
+              selection.delete(c.fileId);
+              const observed=observation.rows.find(x=>x.fileId===c.fileId).live;
+              for(const arr of [state.images,state.inventory]){
+                const item=arr.find(x=>x.id===c.fileId&&x.manifestRow===c.row);
+                if(item){item.description=observed.description;item.tags=observed.tags;item.review=observed.review;}
+              }
+            }
+            state.sheetWritePreview=null;verifiedBatch=null;
+            state.sheetWriteMessage='Receipt observation saved locally; no cloud changes. Review affected records before staging again.';
+            refreshReceipts(receipt.id);showReceipt(resolved,observation);
+            el('receiptStatus').textContent='Observed match recorded locally. No cloud changes or automatic retry. Existing verified undo entries were left intact.';
+            updateReviewCounts();return;
+          }
           if(action==='receipts'){
             const receipts=aiMetadataReceipts(ctx),data=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,items:receipts},null,2),u=URL.createObjectURL(new Blob([data],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-ai-metadata-receipts.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);
             el('receiptStatus').textContent=receipts.length+' receipts; '+receipts.filter(r=>r.status==='pending').length+' require manual verification.';return;
@@ -12341,6 +12457,7 @@ async function nativeMediaPost(route,body,signal){
             const batch=aiApprovalBatch(aiReviewRead(ctx),evidence(),[...selection],Number(el('limit').value),state.images);
             if(JSON.stringify(batch)!==JSON.stringify(verifiedBatch))throw Error('Batch changed. Verify again.');
             const plans=aiMetadataPlans(batch,state.images,ctx,sheetApproval);
+            aiMetadataReady(ctx,plans);
             if(!confirm('Stage '+plans.length+' individually reviewed metadata records in Sheet Approvals? No cloud write occurs yet. Only the displayed fields and owner-reviewed status will change after separate authorization and final approval.'))return;
             for(const {p} of batch)await liveCheck(p,t);
             check();if(t!==ticket||state.sheetWriteBusy||state.renameBusy||state.smartBusy||state.sheetWriteStaged.size||state.sheetWritePreview)throw Error('Approval workspace changed.');
@@ -12406,7 +12523,7 @@ async function nativeMediaPost(route,body,signal){
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -12416,7 +12533,8 @@ async function nativeMediaPost(route,body,signal){
     for(const [n,d] of [['prev',-1],['next',1]])el(n).addEventListener('click',()=>safe(()=>{el('list').selectedIndex=Math.max(0,Math.min(el('list').options.length-1,el('list').selectedIndex+d));showItem();}));
     for(const n of editable)el(n).addEventListener('input',()=>{el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
     el('attest').addEventListener('change',controls);
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','receipts'])el(n).addEventListener('click',()=>void run(n));
+    el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','receipts','observeReceipt','resolveReceipt'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);

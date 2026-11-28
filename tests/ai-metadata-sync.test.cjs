@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const app=fs.readFileSync(path.join(__dirname,'..','web/app.js'),'utf8'),approval=require('../src/sheet-approval.js');
-const f=vm.runInNewContext(app.slice(app.indexOf('  const AI_REVIEW_LIMIT='),app.indexOf('  function aiReviewWorkspace()'))+'\n({aiApprovalEvidence,aiMetadataDraft,aiMetadataPlans,aiMetadataReceiptParse})');
+const f=vm.runInNewContext(app.slice(app.indexOf('  const AI_REVIEW_LIMIT='),app.indexOf('  function aiReviewWorkspace()'))+'\n({aiApprovalEvidence,aiMetadataDraft,aiMetadataPlans,aiMetadataReceiptParse,aiMetadataGridRows,aiMetadataObserve,aiMetadataResolve,aiMetadataRequireFreshEvidence})');
 const ctx={account:'account000000001',sheetId:'sheet00000000001'};
 const p=(n=1)=>({id:'media0000000000'+n,row:n+2,original:'generated'+n+'.png',folder:'Art',mime:'image/png',size:100,version:'7',at:1000,model:'gemini-3.1-flash-lite',before:{fileId:'media0000000000'+n,description:'old',tags:'old tags',review:'pending'},note:null,filename:'New_'+n+'.png',description:'new description',tags:'new tags',category:'illustration'});
 const item=q=>({id:q.id,name:q.original,folder:q.folder,mime:q.mime,size:q.size,manifestRow:q.row});
@@ -25,7 +25,7 @@ test('batch max 10 and no duplicated IDs or rows',()=>{
 });
 test('receipt preserves pending state and exact undo fields; wrong scope fails closed',()=>{
  const q=p(),plan=f.aiMetadataDraft(q,evidence(q),item(q),ctx,approval),change=approval.sheetUndoSnapshot(plan);
- const r={id:'00000000-0000-4000-8000-000000000001',status:'pending',at:2000,changes:[change]};
+ const r={id:'00000000-0000-4000-8000-000000000001',status:'pending',at:2000,tabID:42,changes:[change]};
  const raw=JSON.stringify({schema:1,...ctx,items:[r]});
  assert.equal(f.aiMetadataReceiptParse(raw,ctx)[0].status,'pending');
  assert.throws(()=>f.aiMetadataReceiptParse(raw,{...ctx,sheetId:'other00000000001'}));
@@ -34,7 +34,71 @@ test('receipt preserves pending state and exact undo fields; wrong scope fails c
 test('existing Sheet apply path checks AI source twice and persists uncertainty before POST',()=>{
  const section=app.slice(app.indexOf('  async function sheetWriteApply('),app.indexOf('  function activityTitle('));
  assert.equal((section.match(/await aiMetadataCheckLive/g)||[]).length,2);
- assert.ok(section.indexOf('aiMetadataStoreReceipts(ctx,[...aiMetadataReady(ctx),receipt])')<section.indexOf("method:'POST'"));
+ assert.ok(section.indexOf('aiMetadataStoreReceipts(ctx,[...aiMetadataReady(ctx,plans),receipt])')<section.indexOf("method:'POST'"));
  assert.ok(section.indexOf("status:'verified'")>section.indexOf('Read-back verification differed'));
  assert.match(section,/aiMetadataCheckPlan/);assert.match(section,/sheetApproval\.sheetUndoSnapshot/);
+});
+
+const rec=(n=1)=>{
+ const qs=Array.from({length:n},(_,i)=>p(i+1));
+ const plans=qs.map(q=>f.aiMetadataDraft(q,evidence(q),item(q),ctx,approval));
+ return {id:'00000000-0000-4000-8000-000000000001',status:'pending',at:2000,tabID:42,changes:plans.map(x=>approval.sheetUndoSnapshot(x))};
+};
+const observed=(r,side)=>r.changes.map(c=>({fileId:c.fileId,...c[side]}));
+function grid(r,side){
+ return {sheets:[{properties:{sheetId:r.tabID,title:'Manifest'},data:r.changes.map(c=>{
+ const values=Array.from({length:17},()=>({}));
+ for(const [i,v] of [[0,c.fileId],[9,c[side].description],[10,c[side].tags],[16,c[side].review]])values[i]={userEnteredValue:{stringValue:v}};
+ return {startRow:c.row-1,startColumn:3,rowData:[{values}]};
+ })}]};
+}
+test('typed grid reads reject coercion, formula, wrong tab, wrong rows and duplicates',()=>{
+ const r=rec(10),rows=r.changes.map(c=>c.row),g=grid(r,'after');
+ assert.equal(JSON.stringify(f.aiMetadataGridRows(g,rows,42)),JSON.stringify(observed(r,'after')));
+ for(const bad of [
+ x=>x.sheets[0].properties.sheetId=43,
+ x=>x.sheets[0].data[0].startColumn=4,
+ x=>x.sheets[0].data[0].startRow=99,
+ x=>x.sheets[0].data[0].rowData[0].values[9]={userEnteredValue:{numberValue:42}},
+ x=>x.sheets[0].data[0].rowData[0].values[9]={userEnteredValue:{formulaValue:'=A1'}},
+ x=>x.sheets[0].data[0].rowData[0].values[9]={userEnteredValue:{boolValue:true}},
+ x=>x.sheets[0].data[0].rowData[0].values[9]={userEnteredValue:{stringValue:'=A1'}},
+ x=>x.sheets[0].data[0]=x.sheets[0].data[1],
+ x=>x.sheets[0].data.pop()
+ ]){const x=grid(r,'after');bad(x);assert.throws(()=>f.aiMetadataGridRows(x,rows,42));}
+});
+test('recovery is observation only, rejects wrong identity, mixed, changed and partial reads',()=>{
+ const r=rec(10),before=f.aiMetadataObserve(r,observed(r,'before')),after=f.aiMetadataObserve(r,observed(r,'after'));
+ assert.equal(before.status,'matched-before');assert.equal(after.status,'matched-after');
+ const resolved=f.aiMetadataResolve(r,after,after,3000);assert.equal(resolved.status,'matched-after');
+ const raw=JSON.stringify({schema:1,...ctx,items:[resolved]});assert.equal(f.aiMetadataReceiptParse(raw,ctx)[0].resolvedAt,3000);
+ assert.throws(()=>f.aiMetadataResolve(r,before,after,3000));
+ assert.throws(()=>f.aiMetadataObserve(r,[]));
+ for(let i=0;i<10;i++){
+  const mixed=observed(r,'after');mixed[i]=observed(r,'before')[i];
+  const wrong=observed(r,'after');wrong[i].fileId='different0000001';
+  const edited=observed(r,'after');edited[i].tags='concurrent edit';
+  for(const live of [mixed,wrong,edited]){
+   const o=f.aiMetadataObserve(r,live);assert.equal(o.status,'conflict');assert.throws(()=>f.aiMetadataResolve(r,o,o,3000));
+  }
+ }
+ const recovered=f.aiMetadataResolve(r,before,before,3000);
+ const plan={fileId:r.changes[0].fileId,aiEvidence:{at:2000}};
+ assert.throws(()=>f.aiMetadataRequireFreshEvidence([recovered],[plan]));
+ f.aiMetadataRequireFreshEvidence([recovered],[{...plan,aiEvidence:{at:3001}}]);
+});
+test('stress 1,000 ten-row recovery observations and all single-row conflicts',()=>{
+ const r=rec(10);
+ for(let n=0;n<1000;n++){
+  const side=n%2?'before':'after',live=observed(r,side),good=f.aiMetadataObserve(r,live);
+  assert.equal(good.status,'matched-'+side);
+  live[n%10].description='changed '+n;
+  assert.equal(f.aiMetadataObserve(r,live).status,'conflict');
+ }
+});
+test('recovery UI uses two read-only observations and never submits a write or creates an undo',()=>{
+ const s=app.slice(app.indexOf("          if(action==='observeReceipt'||"),app.indexOf("          if(action==='receipts'){"));
+ assert.equal((s.match(/await aiMetadataObserveReceipt/g)||[]).length,2);
+ assert.match(s,/aiMetadataResolve/);assert.match(s,/confirm\(message/);
+ assert.doesNotMatch(s,/method:\s*['"](?:POST|PATCH)|sheetWriteApply\(|logActivity\(|sheetUndoRequests/);
 });
