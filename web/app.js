@@ -7698,6 +7698,9 @@
     const text=JSON.stringify(log);
     if(text.length>smartRenameQueue.SMART_RENAME_MAX_BYTES)
       throw new Error('Private rename progress is full.');
+    const raw=localStorage.getItem(key);
+    if(raw?JSON.stringify(smartRenameQueue.smartRenameParse(raw,ctx))!==JSON.stringify(state.smartJournal):state.smartJournal?.entries.length!==0)
+      throw Error('Rename journal changed in another window. Refresh before proceeding.');
     localStorage.setItem(key,text);
     state.smartJournal=log;
   }
@@ -7715,14 +7718,21 @@
     const ai=aiSmartSelection;
     let candidates;
     if(ai){
-      if(!ctx||state.smartSelected.size!==1||!state.smartSelected.has(ai.proposal.id)||ai.ctx.account!==ctx.account||ai.ctx.sheetId!==ctx.sheetId)
+      const selected=ai.batch||[{p:ai.proposal,e:null}];
+      if(!ctx||state.smartSelected.size!==selected.length||selected.some(x=>!state.smartSelected.has(x.p.id))||ai.ctx.account!==ctx.account||ai.ctx.sheetId!==ctx.sheetId)
         throw Error('AI filename selection changed. Clear and stage it again.');
-      const p=aiReviewRead(ctx).find(x=>x.id===ai.proposal.id);
-      if(JSON.stringify(p)!==JSON.stringify(ai.proposal))throw Error('AI proposal edited or deleted. Stage it again.');
-      if(smartJournalEntry(p.id))throw Error('This file already has a rename journal record. Use recovery or undo, not a new rename.');
-      const item=state.images.find(x=>x.id===p.id);
-      const parent=state.folderSources.find(x=>x.path===item?.folder&&!x.missing);
-      candidates=[aiRenameCandidate(p,item,parent,ctx,state.images)];
+      const current=aiReviewRead(ctx);
+      if(selected.some(x=>JSON.stringify(current.find(p=>p.id===x.p.id))!==JSON.stringify(x.p)))throw Error('AI proposal edited or deleted. Stage it again.');
+      if(ai.batch){
+        const evidence=aiApprovalParse(localStorage.getItem('jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId),ctx);
+        if(selected.some(x=>JSON.stringify(evidence.find(e=>e.id===x.p.id))!==JSON.stringify(x.e)))throw Error('Individual owner review changed. Stage again.');
+        candidates=aiRenameBatchEntries(selected,state.images,state.folderSources,ctx,state.smartJournal.entries);
+      }else{
+        const p=ai.proposal;
+        if(smartJournalEntry(p.id))throw Error('This file already has a rename journal record. Use recovery or undo, not a new rename.');
+        const item=state.images.find(x=>x.id===p.id),parent=state.folderSources.find(x=>x.path===item?.folder&&!x.missing);
+        candidates=[aiRenameCandidate(p,item,parent,ctx,state.images)];
+      }
     }else candidates=smartRenameQueue.smartRenameBuild(model,state.images,
       state.smartSelected,new Map(),state.folderSources,ctx||{});
     return candidates.map(entry=>{
@@ -7731,22 +7741,34 @@
         folder:entry.folder,mime:entry.mimeType,source:entry.source,
         eligible:true,newInDrive:false
       },entry.newName,{...ctx,folderId:entry.folderId});
-      return {entry,aiProposal:ai?ai.proposal:null,drivePlan:plan,reconcilePlan:{
+      const owner=ai?.batch?.find(x=>x.p.id===entry.fileId);
+      return {entry,aiProposal:owner?.p||ai?.proposal||null,aiEvidence:owner?.e||null,drivePlan:plan,reconcilePlan:{
         fileId:entry.fileId,parentId:entry.folderId,mimeType:entry.mimeType,
         oldName:entry.oldName,newName:entry.newName,manifestRow:entry.manifestRow,
         indexRow:entry.indexRow,account:ctx.account,sheetId:ctx.sheetId
       }};
     });
   }
-  async function aiRenameRecheck(prepared,live,sheetToken,ctx,epoch){
+  function aiRenameSelectionCheck(prepared,ctx,epoch){
     const p=prepared.aiProposal;if(!p)return;
-    if(!smartSession(ctx,epoch)||!aiSmartSelection||
-       JSON.stringify(aiSmartSelection.proposal)!==JSON.stringify(p)||
+    const selected=aiSmartSelection?.batch?.find(x=>x.p.id===p.id);
+    if(!smartSession(ctx,epoch)||!aiSmartSelection||!state.smartSelected.has(p.id)||
+       aiSmartSelection.ctx.account!==ctx.account||aiSmartSelection.ctx.sheetId!==ctx.sheetId||
+       JSON.stringify(selected?.p||aiSmartSelection.proposal)!==JSON.stringify(p)||
        JSON.stringify(aiReviewRead(ctx).find(x=>x.id===p.id))!==JSON.stringify(p))
       throw Error('The approved AI proposal or account changed. No rename permitted.');
-    const row=await sheetWriteReadRow(p.row,sheetToken);
-    if(!smartSession(ctx,epoch)||JSON.stringify(aiReviewRead(ctx).find(x=>x.id===p.id))!==JSON.stringify(p)||
-       !aiRenameBaseline(p,state.images.find(x=>x.id===p.id),live,row))
+    if(prepared.aiEvidence){
+      const evidence=aiApprovalParse(localStorage.getItem('jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId),ctx).find(e=>e.id===p.id);
+      if(!selected||JSON.stringify(selected.e)!==JSON.stringify(prepared.aiEvidence)||JSON.stringify(evidence)!==JSON.stringify(prepared.aiEvidence))
+        throw Error('Individual filename approval was edited or revoked.');
+    }
+  }
+  async function aiRenameRecheck(prepared,live,sheetToken,ctx,epoch){
+    const p=prepared.aiProposal;if(!p)return;
+    aiRenameSelectionCheck(prepared,ctx,epoch);
+    const row=prepared.aiEvidence?(await aiMetadataReadExactRows([p.row],prepared.aiTabID,ctx,sheetToken))[0]:await sheetWriteReadRow(p.row,sheetToken);
+    aiRenameSelectionCheck(prepared,ctx,epoch);
+    if(!aiRenameBaseline(p,state.images.find(x=>x.id===p.id),live,row))
       throw Error('The inspected Drive version or Manifest metadata changed. Re-inspect before renaming.');
   }
   function smartJournalEntry(id){
@@ -7845,7 +7867,7 @@
     $('smartQueuePage').textContent=connected?
       model.page+' / '+model.pages+' · '+model.total+' match(es) · '+
       state.smartSelected.size+' selected':'—';
-    $('smartQueueStatus').textContent=state.smartMessage||(aiSmartSelection?'AI filename selected: '+aiSmartSelection.proposal.original+' → '+aiSmartSelection.proposal.filename+'. Preview and approve one name only.':'')||
+    $('smartQueueStatus').textContent=state.smartMessage||(aiSmartSelection?'AI filename selection: '+state.smartSelected.size+' owner-attested file(s). Preview before approval.':'')||
       (connected?counts.total+' Manifest R proposals · '+counts.ready+
         ' ready for verified preview · '+counts.sheetRecorded+
         ' already recorded in Sheet · '+blocked+' need attention. '+
@@ -7912,15 +7934,16 @@
     const ctx=activityContext(),epoch=state.authEpoch;
     if(!ctx||!state.smartJournal||state.smartJournalError)return;
     state.smartPreview=null;state.smartUndoPreview=null;state.smartBusy=true;
-    state.smartMessage=aiSmartSelection?'Validating one owner-attested AI filename…':'Validating selected Manifest R proposals…';
+    state.smartMessage=aiSmartSelection?'Validating owner-attested AI filenames…':'Validating selected Manifest R proposals…';
     renderSmartQueue();
     try{
       const plans=smartQueueCandidatePlans();
       if(plans.some(p=>smartJournalEntry(p.entry.fileId)&&smartJournalEntry(p.entry.fileId).status!=='ready'))
         throw new Error('A selected file already has a progress history; inspect it before reapplying.');
       const items=[],folderListings=new Map();
+      const aiTabID=aiSmartSelection?.batch?await sheetWriteManifestID(state.accessToken):null;
       for(let i=0;i<plans.length;i++){
-        const {drivePlan,reconcilePlan,entry,aiProposal}=plans[i];
+        const {drivePlan,reconcilePlan,entry,aiProposal,aiEvidence}=plans[i];
         if(!smartSession(ctx,epoch))throw new Error('Account or screen changed during read-only preview.');
         state.smartMessage='Read-only verification '+(i+1)+' of '+plans.length+': '+drivePlan.oldName;
         renderSmartQueue();
@@ -7938,7 +7961,7 @@
         const sc=filenameReconcile.reconcileSheetCheck(reconcilePlan,sheet);
         if(!dc.ok)throw new Error(drivePlan.oldName+': '+dc.reason);
         if(!sc.ok)throw new Error(drivePlan.oldName+': '+sc.reason);
-        const prepared={entry,drivePlan,reconcilePlan,version:dc.version,sheet,aiProposal};
+        const prepared={entry,drivePlan,reconcilePlan,version:dc.version,sheet,aiProposal,aiEvidence,aiTabID};
         await aiRenameRecheck(prepared,live,state.accessToken,ctx,epoch);
         items.push(prepared);
       }
@@ -8050,12 +8073,17 @@
   async function smartApplyOne(prepared,driveToken,sheetToken,tabIds,ctx,epoch){
     const {entry,drivePlan,reconcilePlan,version,sheet}=prepared;
     if(!smartSession(ctx,epoch))throw new Error('Google account or view changed before Drive write.');
-    if(smartJournalEntry(entry.fileId)?.status!=='ready')
+    if(prepared.aiEvidence?!!smartJournalEntry(entry.fileId):smartJournalEntry(entry.fileId)?.status!=='ready')
       throw new Error('This file was already submitted or its progress is uncertain.');
+    if(prepared.aiEvidence&&tabIds.manifestId!==prepared.aiTabID)throw Error('Manifest tab changed since preview.');
     // Authoritative checks run again immediately before EACH separate PATCH.
     const checked=await smartCheckLiveRename(prepared,driveToken,{sheetToken,originalSheet:sheet});
     await aiRenameRecheck(prepared,checked.drive,sheetToken,ctx,epoch);
     if(!smartSession(ctx,epoch))throw new Error('Account changed after live verification.');
+    if(prepared.aiEvidence){
+      aiRenameSelectionCheck(prepared,ctx,epoch);
+      smartStoreJournal(aiRenameJournalAppend(state.smartJournal,entry,ctx,smartRenameQueue));
+    }
     let submitted=false,verified=false;
     try{
       smartMove(entry.fileId,'drive-submitting',
@@ -8070,6 +8098,7 @@
       const readback=await driveRenameLiveFile(entry.fileId,driveToken);
       if(!driveRename.driveRenameVerified(drivePlan,readback))
         throw new Error('Drive read-back did not verify new filename and parent folder.');
+      if(!smartSession(ctx,epoch))throw Error('Account or view changed during Drive readback. Inspect the original journal before retrying.');
       verified=true;
       smartMove(entry.fileId,'drive-verified','Real Drive name verified; Sheet reconciliation is pending.');
       if(!logActivity('drive-rename',{fileId:entry.fileId,count:1,
@@ -8082,11 +8111,15 @@
       }
       state.filenameStaged.delete(entry.fileId);
       state.smartSelected.delete(entry.fileId);
-      if(prepared.aiProposal)aiSmartSelection=null;
+      if(prepared.aiEvidence&&aiSmartSelection?.batch){
+        aiSmartSelection={...aiSmartSelection,batch:aiSmartSelection.batch.filter(x=>x.p.id!==entry.fileId)};
+        if(!aiSmartSelection.batch.length)aiSmartSelection=null;
+      }else if(prepared.aiProposal)aiSmartSelection=null;
       state.filenameImportedQueue=state.filenameImportedQueue.filter(x=>x.fileId!==entry.fileId);
       buildFolderIndex();
       await smartSyncSheet(entry,reconcilePlan,sheetToken,tabIds,readback.version,{baseline:sheet});
     }catch(error){
+      if(!smartSession(ctx,epoch))throw error;
       if(submitted&&!verified){
         try{smartMove(entry.fileId,'drive-uncertain',
           'Drive PATCH may have happened. Inspect the real file, never retry blindly.');}catch{}
@@ -8097,13 +8130,21 @@
       throw error;
     }
   }
-  async function smartApproveSelected(){
+  async function smartApproveSelected(lockedAI=false){
     const prepared=state.smartPreview,ctx=activityContext(),epoch=state.authEpoch;
     if(state.smartBusy||state.renameBusy||state.sheetWriteBusy||!prepared||
        !ctx||!smartSession(ctx,epoch)||!state.smartJournal||state.smartJournalError)return;
     if(JSON.stringify(prepared.ctx)!==JSON.stringify(ctx)||
        JSON.stringify(prepared.selection)!==JSON.stringify([...state.smartSelected]))
       {state.smartPreview=null;state.smartMessage='Selection changed; preview again.';renderSmartQueue();return;}
+    const aiBatch=prepared.entries.some(x=>x.aiEvidence);
+    if(aiBatch&&(!prepared.entries.every(x=>x.aiEvidence)||prepared.entries.length>AI_RENAME_BATCH_LIMIT))throw Error('Invalid mixed AI filename batch.');
+    if(aiBatch&&!lockedAI){
+      try{
+        if(!navigator.locks?.request)throw Error('Local locking required for AI filename approval.');
+        await navigator.locks.request('jack-vault-ai-inspection',{ifAvailable:true,mode:'exclusive'},async lock=>{if(!lock)throw Error('Another AI operation is running.');await smartApproveSelected(true);});
+      }catch(e){state.smartMessage=e.message;renderSmartQueue();}return;
+    }
     if(!confirm('This is a REAL batch of '+prepared.entries.length+
       ' separately verified, sequential Drive renames and Manifest AD Sheet reconciliations. '+
       'Google grants broad temporary metadata and Sheet editing permission, not per-file scopes. '+
@@ -8122,6 +8163,13 @@
         smartCheckWriteIdentity(sheetToken,ctx.account)
       ]);
       const tabIds=await reconcileTabIDs(sheetToken);
+      if(aiBatch){
+        for(const item of prepared.entries){
+          aiRenameSelectionCheck(item,ctx,epoch);
+          if(item.aiTabID!==tabIds.manifestId)throw Error('Manifest tab changed since preview.');
+        }
+        if(state.smartJournal.entries.length+prepared.entries.length>smartRenameQueue.SMART_RENAME_HISTORY_LIMIT)throw Error('Not enough journal capacity for this batch.');
+      }
       if(!confirm('FINAL APPROVAL: Process '+prepared.entries.length+
         ' reviewed filenames one by one? Each Drive file receives only a name PATCH, '+
         'then one Manifest AD cell is synchronized. Search Index formulas stay untouched. '+
@@ -8132,7 +8180,7 @@
         throw new Error('Account or preview changed at final confirmation.');
       // Write ahead before the first remote change, preventing silent replay
       // after browser crash or Windows update.
-      const existing=prepared.entries.filter(x=>!smartJournalEntry(x.entry.fileId));
+      const existing=aiBatch?[]:prepared.entries.filter(x=>!smartJournalEntry(x.entry.fileId));
       if(existing.length){
         smartStoreJournal(smartRenameQueue.smartRenameAppend(state.smartJournal,
           existing.map(x=>x.entry),ctx));
@@ -8152,6 +8200,7 @@
         'Each file has a private undo record. No other Sheet cells were changed.';
     }catch(error){
       state.smartPreview=null;
+      if(aiBatch){aiSmartSelection=null;state.smartSelected.clear();}
       state.smartMessage=(approved?'Queue STOPPED. Inspect recorded progress before retrying: ':
         'No batch writes started: ')+(error.message||'Google approval or live verification failed.');
     }finally{
@@ -12043,6 +12092,31 @@ async function nativeMediaPost(route,body,signal){
     return {fileId:p.id,oldName:p.original,newName:p.filename,folder:p.folder,folderId:parent.id,mimeType:p.mime,
       manifestRow:p.row,indexRow:item.indexRow,account:ctx.account,sheetId:ctx.sheetId,source:'Gemini suggestion · owner-attested'};
   }
+  const AI_RENAME_BATCH_LIMIT=5;
+  function aiRenameBatchEntries(batch,items,folders,ctx,journal){
+    if(!Array.isArray(batch)||!batch.length||batch.length>AI_RENAME_BATCH_LIMIT)throw Error('Select 1–5 individually reviewed filename-only proposals.');
+    const ids=new Set(),rows=new Set(),indexRows=new Set(),names=new Set();
+    return batch.map(({p,e})=>{
+      const item=items.find(x=>x.id===p?.id);
+      if(!p||!e||e.id!==p.id||e.snapshot!==aiApprovalSnapshot(p)||aiApprovalStatus(p,item,e)!=='attested')throw Error('Current individual filename review required.');
+      const fields=aiApprovalEvidence(p,e.fields,e.at).fields;
+      if(!fields.filename||fields.description||fields.tags)throw Error('Select filename only; metadata approval is separate.');
+      const parents=folders.filter(x=>x.path===item?.folder&&!x.missing);
+      if(parents.length!==1)throw Error('Ambiguous Drive parent.');
+      const entry=aiRenameCandidate(p,item,parents[0],ctx,items);
+      const name=entry.folderId+'\0'+entry.newName.normalize('NFKC').toLocaleLowerCase('en-US');
+      if(ids.has(entry.fileId)||rows.has(entry.manifestRow)||indexRows.has(entry.indexRow)||names.has(name))throw Error('Duplicate target ID, Manifest/index row or destination name.');
+      if(journal.some(x=>x.fileId===entry.fileId))throw Error('A selected file has prior rename progress. Use recovery or undo.');
+      ids.add(entry.fileId);rows.add(entry.manifestRow);indexRows.add(entry.indexRow);names.add(name);
+      return entry;
+    });
+  }
+  function aiRenameJournalAppend(log,entry,ctx,queue){
+    if(!log||!Array.isArray(log.entries)||log.entries.length>=queue.SMART_RENAME_HISTORY_LIMIT)throw Error('Rename journal is full; existing recovery records will not be dropped.');
+    const next=queue.smartRenameAppend(log,[entry],ctx);
+    if(log.entries.some(old=>!next.entries.some(x=>JSON.stringify(x)===JSON.stringify(old))))throw Error('Rename journal would discard earlier recovery records.');
+    return next;
+  }
   function aiRenameBaseline(p,item,live,row){
     // Metadata review is independent of naming. Local note edits are allowed;
     // the exact Drive version and inspected Manifest baseline are not.
@@ -12342,7 +12416,7 @@ async function nativeMediaPost(route,body,signal){
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
     const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='AI Review';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog';dlg.setAttribute('aria-label','AI Review workspace');dlg.style.width='min(1100px,94vw)';dlg.style.maxWidth='94vw';
-    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">AI · OWNER REVIEW</p><h2>AI Review workspace</h2></div><button class="icon-button" type="button" data-ar="close" aria-label="Close">×</button></div><p class="dialog-copy">Review each original and choose the exact fields to approve for a batch preview. Metadata-only selections can be staged in Sheet Approvals (maximum 10). Filename approval remains separate.</p><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"><label class="field-label">Find proposal<input class="field" data-ar="search" placeholder="Filename or folder"></label><label class="field-label">Status<select class="field" data-ar="filter"><option value="all">All</option><option value="pending">Pending</option><option value="attested">Owner reviewed locally</option><option value="stale">Stale</option><option value="blocked">Blocked</option></select></label><label class="field-label">Preview limit<select class="field" data-ar="limit"><option>5</option><option selected>10</option><option>25</option></select></label></div><p data-ar="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:18px"><div><label class="field-label">Proposals<select data-ar="list" class="field" size="10" style="width:100%;height:auto;min-height:180px"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="prev" type="button">Previous</button><button class="btn outline" data-ar="next" type="button">Next</button></div><p data-ar="selected"></p><button class="btn outline" data-ar="toggle" type="button">Add reviewed item to preview</button><button class="btn outline" data-ar="clear" type="button">Clear selection</button></div><div><p data-ar="source" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><img data-ar="image" alt="Verified source preview" style="display:none;max-width:100%;max-height:320px;object-fit:contain"><button class="btn outline" data-ar="load" type="button">Load original for review</button><p data-ar="before" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ar="name" maxlength="96"></label><label><input type="checkbox" data-ar="useName"> Include filename</label><label class="field-label">Proposed description<textarea class="field" data-ar="desc" rows="3" maxlength="2000"></textarea></label><label><input type="checkbox" data-ar="useDesc"> Include description</label><label class="field-label">Proposed tags<input class="field" data-ar="tags" maxlength="400"></label><label><input type="checkbox" data-ar="useTags"> Include tags</label><label class="field-label">Category (local only)<select class="field" data-ar="category"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><label><input type="checkbox" data-ar="attest"> I inspected this image and checked the selected fields, including any existing values they would replace.</label><div class="dialog-actions"><button class="btn outline" data-ar="save" type="button">Save draft edits</button><button class="btn primary" data-ar="review" type="button">Save individual review evidence</button><button class="btn outline" data-ar="revoke" type="button">Revoke review evidence</button></div></div></div><hr><button class="btn primary" data-ar="preview" type="button">Verify selected batch (read-only)</button><button class="btn outline" data-ar="stageMeta" type="button" disabled>Stage verified metadata batch</button><button class="btn outline" data-ar="export" type="button">Export review evidence</button><button class="btn outline" data-ar="receipts" type="button">Export metadata receipts</button><details open><summary>Metadata receipt recovery</summary><p class="field-help">Inspect uncertain submissions using read-only Sheet checks. Matching values do not prove who wrote them. Mixed or conflicting rows remain blocked. No automatic retry, restore or new undo record.</p><label class="field-label">Saved receipt<select class="field" data-ar="receiptList"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="observeReceipt" type="button">Check live receipt</button><button class="btn outline" data-ar="resolveReceipt" type="button" disabled>Record observed match</button></div><p data-ar="receiptStatus" role="status" class="field-help"></p><pre data-ar="receiptDiff" style="max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre></details><pre data-ar="diff" style="max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">AI · OWNER REVIEW</p><h2>AI Review workspace</h2></div><button class="icon-button" type="button" data-ar="close" aria-label="Close">×</button></div><p class="dialog-copy">Review each original and choose the exact fields to approve for a batch preview. Metadata-only selections can be staged in Sheet Approvals (maximum 10). Filename approval remains separate.</p><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"><label class="field-label">Find proposal<input class="field" data-ar="search" placeholder="Filename or folder"></label><label class="field-label">Status<select class="field" data-ar="filter"><option value="all">All</option><option value="pending">Pending</option><option value="attested">Owner reviewed locally</option><option value="stale">Stale</option><option value="blocked">Blocked</option></select></label><label class="field-label">Preview limit<select class="field" data-ar="limit"><option>5</option><option selected>10</option><option>25</option></select></label></div><p data-ar="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:18px"><div><label class="field-label">Proposals<select data-ar="list" class="field" size="10" style="width:100%;height:auto;min-height:180px"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="prev" type="button">Previous</button><button class="btn outline" data-ar="next" type="button">Next</button></div><p data-ar="selected"></p><button class="btn outline" data-ar="toggle" type="button">Add reviewed item to preview</button><button class="btn outline" data-ar="clear" type="button">Clear selection</button></div><div><p data-ar="source" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><img data-ar="image" alt="Verified source preview" style="display:none;max-width:100%;max-height:320px;object-fit:contain"><button class="btn outline" data-ar="load" type="button">Load original for review</button><p data-ar="before" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ar="name" maxlength="96"></label><label><input type="checkbox" data-ar="useName"> Include filename</label><label class="field-label">Proposed description<textarea class="field" data-ar="desc" rows="3" maxlength="2000"></textarea></label><label><input type="checkbox" data-ar="useDesc"> Include description</label><label class="field-label">Proposed tags<input class="field" data-ar="tags" maxlength="400"></label><label><input type="checkbox" data-ar="useTags"> Include tags</label><label class="field-label">Category (local only)<select class="field" data-ar="category"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><label><input type="checkbox" data-ar="attest"> I inspected this image and checked the selected fields, including any existing values they would replace.</label><div class="dialog-actions"><button class="btn outline" data-ar="save" type="button">Save draft edits</button><button class="btn primary" data-ar="review" type="button">Save individual review evidence</button><button class="btn outline" data-ar="revoke" type="button">Revoke review evidence</button></div></div></div><hr><button class="btn primary" data-ar="preview" type="button">Verify selected batch (read-only)</button><button class="btn outline" data-ar="stageMeta" type="button" disabled>Stage verified metadata batch</button><button class="btn outline" data-ar="stageNames" type="button" disabled>Stage verified filenames (max 5)</button><button class="btn outline" data-ar="export" type="button">Export review evidence</button><button class="btn outline" data-ar="receipts" type="button">Export metadata receipts</button><details open><summary>Metadata receipt recovery</summary><p class="field-help">Inspect uncertain submissions using read-only Sheet checks. Matching values do not prove who wrote them. Mixed or conflicting rows remain blocked. No automatic retry, restore or new undo record.</p><label class="field-label">Saved receipt<select class="field" data-ar="receiptList"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="observeReceipt" type="button">Check live receipt</button><button class="btn outline" data-ar="resolveReceipt" type="button" disabled>Record observed match</button></div><p data-ar="receiptStatus" role="status" class="field-help"></p><pre data-ar="receiptDiff" style="max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre></details><pre data-ar="diff" style="max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-ar="'+n+'"]');
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
@@ -12361,6 +12435,7 @@ async function nativeMediaPost(route,body,signal){
       el('review').disabled=busy||!loaded||!el('attest').checked;
       el('preview').disabled=busy||!selection.size;
       el('stageMeta').disabled=busy||!verifiedBatch||verifiedBatch.length>10||verifiedBatch.some(x=>x.fields.filename);
+      el('stageNames').disabled=busy||!verifiedBatch||verifiedBatch.length>AI_RENAME_BATCH_LIMIT||verifiedBatch.some(x=>!x.fields.filename||x.fields.description||x.fields.tags);
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -12465,6 +12540,25 @@ async function nativeMediaPost(route,body,signal){
             const receipts=aiMetadataReceipts(ctx),data=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,items:receipts},null,2),u=URL.createObjectURL(new Blob([data],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-ai-metadata-receipts.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);
             el('receiptStatus').textContent=receipts.length+' receipts; '+receipts.filter(r=>r.status==='pending').length+' require manual verification.';return;
           }
+          if(action==='stageNames'){
+            const ready=()=>{check();if(t!==ticket||state.smartBusy||state.renameBusy||state.sheetWriteBusy||state.smartSelected.size||state.filenameStaged.size||state.smartPreview||state.renamePrepared||state.sheetWriteStaged.size||state.sheetWritePreview||state.smartJournalError||!state.smartJournal)throw Error('Finish or clear existing approvals first.');};
+            ready();
+            if(!verifiedBatch)throw Error('Verify a filename-only batch first.');
+            if(aiMetadataReceipts(ctx).some(r=>r.status==='pending'))throw Error('Resolve pending AI metadata receipts first.');
+            const batch=aiApprovalBatch(aiReviewRead(ctx),evidence(),[...selection],Number(el('limit').value),state.images);
+            if(JSON.stringify(batch)!==JSON.stringify(verifiedBatch))throw Error('Batch changed. Verify again.');
+            aiRenameBatchEntries(batch,state.images,state.folderSources,ctx,state.smartJournal.entries);
+            if(!confirm('Stage '+batch.length+' individually reviewed filenames? No cloud writes yet. Smart Rename will check exact Drive names and complete folder listings before separate authorization.'))return;
+            for(const {p} of batch)await liveCheck(p,t);
+            ready();
+            const fresh=aiApprovalBatch(aiReviewRead(ctx),evidence(),[...selection],Number(el('limit').value),state.images);
+            if(JSON.stringify(batch)!==JSON.stringify(fresh))throw Error('Proposal or individual approval changed.');
+            aiRenameBatchEntries(fresh,state.images,state.folderSources,ctx,state.smartJournal.entries);
+            aiSmartSelection={batch:fresh,ctx};
+            state.smartSelected=new Set(fresh.map(x=>x.p.id));state.smartPreview=null;state.smartUndoPreview=null;
+            state.smartMessage=fresh.length+' individually attested AI filenames staged. Run read-only Smart Rename preview. No remote changes.';
+            dlg.close();displayPage('filename-review');renderFilenameReview();return;
+          }
           if(action==='stageMeta'){
             if(!verifiedBatch||state.sheetWriteBusy||state.renameBusy||state.smartBusy||state.sheetWriteStaged.size||state.sheetWritePreview)throw Error('Verify a batch and clear any existing Sheet or rename approval first.');
             aiMetadataReady(ctx);
@@ -12548,7 +12642,7 @@ async function nativeMediaPost(route,body,signal){
     for(const n of editable)el(n).addEventListener('input',()=>{el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
     el('attest').addEventListener('change',controls);
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','receipts','observeReceipt','resolveReceipt'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
