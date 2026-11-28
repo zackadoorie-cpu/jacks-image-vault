@@ -12594,13 +12594,100 @@ async function nativeMediaPost(route,body,signal){
     const next=parse(JSON.stringify({schema:1,albums:[...albums,{id,name,ids:[...ids],createdAt:now,updatedAt:now}]}));
     return next[next.length-1];
   }
+  // v3.2.0: read-only audit, never a move authorization or executable move plan.
+  function sortMoveFolderChain(folder,taxonomy){
+    if(!folder||!sortID(folder.id)||!sortID(folder.rootId)||!sortPath(folder.path)||!sortPath(folder.rootPath)||!folder.path.startsWith(folder.rootPath+'/'))throw Error('Unverified folder mapping.');
+    const path=folder.path.split('/'),root=folder.rootPath.split('/');
+    if(root.length!==1||path.length-root.length>12)throw Error('Unsupported root or nesting depth.');
+    const chain=[{id:folder.rootId,path:folder.rootPath,name:root[0]}];
+    for(let n=root.length+1;n<=path.length;n++){
+      const p=path.slice(0,n).join('/'),matches=taxonomy.filter(f=>f.path===p&&f.rootId===folder.rootId);
+      if(matches.length!==1||!sortID(matches[0].id)||chain.some(x=>x.id===matches[0].id))throw Error('Folder path cannot be resolved to unique IDs.');
+      chain.push({id:matches[0].id,path:p,name:path[n-1]});
+    }
+    if(chain[chain.length-1].id!==folder.id)throw Error('Folder ID changed.');
+    return chain;
+  }
+  function sortMoveFolderCheck(chain,metadata){
+    if(!Array.isArray(metadata)||chain.length!==metadata.length)throw Error('Missing live folder evidence.');
+    for(let i=0;i<chain.length;i++){
+      const expected=chain[i],live=metadata[i];
+      if(!live||live.id!==expected.id||live.name!==expected.name||live.mimeType!=='application/vnd.google-apps.folder'||live.trashed!==false||live.ownedByMe!==true||live.shared!==false||live.driveId||
+        !Array.isArray(live.parents)||live.parents.length!==1||!sortID(live.parents[0])||(i>0&&live.parents[0]!==chain[i-1].id))throw Error('Live folder identity, ancestry, ownership or sharing is not verified.');
+    }
+    return metadata[metadata.length-1];
+  }
+  function sortMoveFileCheck(item,source,dest,live,sourceMeta,destMeta,contents){
+    if(!item||!source||!dest||source.id===dest.id||source.rootId!==dest.rootId||!sortID(item.id)||!sortID(source.id)||!sortID(dest.id))throw Error('Only distinct same-root folders are supported.');
+    if(!live||live.id!==item.id||live.name!==item.name||live.mimeType!==item.mime||!(/^(image|video)\//.test(live.mimeType)||live.mimeType==='application/pdf')||
+      live.trashed!==false||live.ownedByMe!==true||live.shared!==false||live.driveId||!Array.isArray(live.parents)||live.parents.length!==1||live.parents[0]!==source.id||
+      !/^\d+$/.test(String(live.version||''))||!Number.isSafeInteger(item.size)||item.size<=0||String(live.size)!==String(item.size)||
+      typeof live.md5Checksum!=='string'||!(/^[a-f0-9]{32}$/i.test(live.md5Checksum))||!Number.isFinite(Date.parse(live.modifiedTime)))throw Error('Live file identity, parent, content metadata or ownership cannot be verified.');
+    if(sourceMeta?.id!==source.id||destMeta?.id!==dest.id)throw Error('Folder evidence mismatched.');
+    if(!Array.isArray(contents)||contents.length>10000)throw Error('Destination listing incomplete.');
+    const ids=new Set(),target=live.name.normalize('NFKC').toLowerCase();
+    for(const entry of contents){
+      if(!entry||!sortID(entry.id)||ids.has(entry.id)||entry.trashed!==false||typeof entry.name!=='string')throw Error('Destination listing inconsistent.');
+      ids.add(entry.id);
+      if(entry.id===item.id||entry.name.normalize('NFKC').toLowerCase()===target)throw Error('Destination already contains this file or a conflicting name.');
+    }
+    return {version:String(live.version),modifiedTime:live.modifiedTime,checksum:live.md5Checksum,
+      capabilityHints:live.capabilities?.canMoveItemWithinDrive===true&&sourceMeta.capabilities?.canRemoveChildren===true&&destMeta.capabilities?.canAddChildren===true};
+  }
+  function sortMoveSheetAudit(data,item,source,dest){
+    const sheet=(data?.sheets||[]).filter(s=>s.properties?.title==='Manifest'),folders=(data?.sheets||[]).filter(s=>s.properties?.title==='Folders'),index=(data?.sheets||[]).filter(s=>s.properties?.title==='Search Index');
+    if(sheet.length!==1||folders.length!==1||index.length!==1)throw Error('Inventory tabs cannot be verified.');
+    function cells(tab,r,c){
+      const hits=(tab.data||[]).filter(g=>(g.startRow||0)===r&&(g.startColumn||0)===c);
+      if(hits.length!==1||!Array.isArray(hits[0].rowData?.[0]?.values))throw Error('Missing typed inventory cells.');
+      return hits[0].rowData[0].values.map(v=>v.userEnteredValue||{});
+    }
+    const h=cells(sheet[0],0,0),row=cells(sheet[0],item.manifestRow-1,0),fh=cells(folders[0],0,0),ih=cells(index[0],0,0);
+    const str=(v)=>typeof v?.stringValue==='string'?v.stringValue:null;
+    const labels=[[0,'Collection'],[1,'Folder path'],[3,'Drive file ID'],[5,'MIME type'],[6,'Size bytes'],[11,'Folder category']];
+    if(labels.some(([n,label])=>str(h[n])!==label)||str(fh[0])!=='Collection'||str(fh[1])!=='Folder path'||str(fh[2])!=='Drive folder ID'||str(ih[0])!=='Collection'||str(ih[1])!=='Folder')throw Error('Inventory location schema differs.');
+    if(str(row[0])!==source.rootPath||str(row[1])!==source.path||str(row[3])!==item.id||str(row[5])!==item.mime||row[6]?.numberValue!==item.size||str(row[11])===null)throw Error('Manifest row identity or current location does not match live review.');
+    if(source.rootId!==dest.rootId)throw Error('Cross-root changes are blocked.');
+    const formulas=cells(index[0],1,0);
+    const a=formulas[0]?.formulaValue,b=formulas[1]?.formulaValue;
+    const match=(v,col)=>typeof v==='string'&&new RegExp('^=ARRAYFORMULA\\(IF\\(Manifest!D2:D(\\d+)="","",Manifest!'+col+'2:'+col+'\\1\\)\\)$','i').test(v.replace(/\s/g,''));
+    if(!match(a,'A')||!match(b,'B'))throw Error('Search Index location formulas differ; no write mapping inferred.');
+    return {manifestRow:item.manifestRow,category:str(row[11]),indexDerived:true};
+  }
+  async function sortMoveReadOnly(item,source,dest,taxonomy,sheetId,check,read){
+    if(!sortID(sheetId)||!Number.isSafeInteger(item.manifestRow)||item.manifestRow<2||item.manifestRow>50000)throw Error('Invalid inventory row.');
+    const fields='id,name,mimeType,parents,trashed,ownedByMe,shared,driveId,version,size,md5Checksum,modifiedTime,capabilities(canMoveItemWithinDrive,canRemoveChildren,canAddChildren)';
+    const get=async url=>{check();const result=await read(url);check();return result;};
+    const meta=id=>get('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?'+new URLSearchParams({fields,supportsAllDrives:'true'}));
+    const a=sortMoveFolderChain(source,taxonomy),b=sortMoveFolderChain(dest,taxonomy),cache=new Map();
+    async function chainMeta(chain){const out=[];for(const x of chain){if(!cache.has(x.id))cache.set(x.id,await meta(x.id));out.push(cache.get(x.id));}return sortMoveFolderCheck(chain,out);}
+    const sm=await chainMeta(a),dm=await chainMeta(b),live=await meta(item.id);
+    const contents=[],tokens=new Set();let cursor='';
+    for(let page=0;page<10;page++){
+      const p=new URLSearchParams({q:"'"+dest.id+"' in parents and trashed = false",fields:'nextPageToken,incompleteSearch,files(id,name,trashed)',pageSize:'1000',supportsAllDrives:'true',includeItemsFromAllDrives:'true'});
+      if(cursor)p.set('pageToken',cursor);
+      const batch=await get('https://www.googleapis.com/drive/v3/files?'+p);
+      if(batch.incompleteSearch||!Array.isArray(batch.files))throw Error('Destination listing incomplete.');
+      contents.push(...batch.files);if(contents.length>10000)throw Error('Destination listing exceeds 10,000 entries.');
+      if(!batch.nextPageToken){cursor='';break;}
+      if(typeof batch.nextPageToken!=='string'||tokens.has(batch.nextPageToken))throw Error('Destination listing pagination invalid.');
+      cursor=batch.nextPageToken;tokens.add(cursor);
+    }
+    if(cursor)throw Error('Destination listing exceeds 10 pages.');
+    const file=sortMoveFileCheck(item,source,dest,live,sm,dm,contents);
+    const p=new URLSearchParams({includeGridData:'true',fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue)))'});
+    for(const range of ["'Manifest'!A1:L1","'Manifest'!A"+item.manifestRow+":L"+item.manifestRow,"'Folders'!A1:C1","'Search Index'!A1:B1","'Search Index'!A2:B2"])p.append('ranges',range);
+    const sheet=sortMoveSheetAudit(await get('https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(sheetId)+'?'+p),item,source,dest);
+    check();return {file,sheet};
+  }
+  function sortMoveGet(url,signal){return googleGet(url,{signal});}
   let aiApprovalClose=()=>{};
   let aiApprovalOpen=()=>{};
   let sortingCloseForAuth=()=>{};
+  let sortingOpen=null;
   function initSortingDesk(){
     const anchor=$('sidebarUpdates');
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
-    const btn=document.createElement('button');btn.type='button';btn.className='side-settings';btn.textContent='Intelligent Sorting';anchor.after(btn);
     const dlg=document.createElement('dialog');dlg.className='dialog';dlg.setAttribute('aria-label','Intelligent Sorting Desk');dlg.style.width='min(1150px,94vw)';dlg.style.maxWidth='94vw';
     dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">ORGANIZE · LOCAL ONLY</p><h2>Intelligent Sorting Desk</h2></div><button class="icon-button" data-sort="close" type="button" aria-label="Close">×</button></div><p class="dialog-copy">Recommendations use reviewed catalog descriptions and tags, not unapproved AI drafts. No Gemini requests, moves, renames or Sheet changes. Folder mappings come from the last verified discovery; refresh Drive before relying on them.</p><p data-sort="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px"><div><h3>Folder rules</h3><label class="field-label">Existing destination<select class="field" data-sort="folder"></select></label><label class="field-label">Match field<select class="field" data-sort="field"><option value="both">Description or tags</option><option value="description">Description</option><option value="tags">Tags</option></select></label><label class="field-label">Match mode<select class="field" data-sort="mode"><option value="any">Any alias</option><option value="all">All aliases</option></select></label><label class="field-label">Aliases (one per line, max 8)<textarea class="field" data-sort="aliases" rows="5" maxlength="808" placeholder="Example: kitten&#10;cat"></textarea></label><div class="dialog-actions"><button class="btn primary" type="button" data-sort="save">Save local rule</button><button class="btn outline" type="button" data-sort="remove">Delete rule</button><button class="btn outline" type="button" data-sort="export">Export rules</button></div><p data-sort="inactive" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><p class="field-help">Whole words or phrases, no automatic defaults. A renamed or missing destination disables its old rule. Select the current path and explicitly save to rebind it.</p></div><div><h3>Taxonomy snapshot</h3><pre data-sort="taxonomy" style="max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><h3>Smart Collections integration</h3><p class="field-help">Choose a result to see matching existing collections using their own existing rule semantics. No membership or rules are modified here.</p><pre data-sort="collections" style="max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre><button class="btn outline" data-sort="openCollections" type="button">Open Smart Collections</button></div></div><hr><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end"><label class="field-label">Result filter<select class="field" data-sort="filter"><option value="suggested">Suggested destinations</option><option value="ambiguous">Ambiguous</option><option value="unmatched">No matching rule</option><option value="current">Current folder matches</option><option value="ineligible">Not eligible</option><option value="all">All records</option></select></label><label class="field-label">Find name or folder<input class="field" data-sort="query" maxlength="150"></label><button class="btn primary" data-sort="scan" type="button">Run local preview</button></div><p data-sort="counts"></p><label class="field-label">Results<select class="field" data-sort="results" size="9" style="height:auto;width:100%"></select></label><div class="dialog-actions"><button class="btn outline" data-sort="prev" type="button">Previous 100</button><button class="btn outline" data-sort="next" type="button">Next 100</button></div><pre data-sort="detail" style="max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     const reviewPanel=document.createElement('section');
@@ -12612,6 +12699,9 @@ async function nativeMediaPost(route,body,signal){
     const albumPanel=document.createElement('section');
     albumPanel.innerHTML='<h3>Create an accepted-items album</h3><p class="field-help">Select current accepted decisions in Saved decisions above. Preview an exact fixed set of IDs. No new matches are added automatically. Once created, it is an ordinary editable local album, not a future move approval.</p><label class="field-label">Album name<input class="field" data-sort="albumName" maxlength="80"></label><div class="dialog-actions"><button type="button" class="btn outline" data-sort="albumPreview">Preview selected accepted items</button><button type="button" class="btn primary" data-sort="albumCreate">Create fixed album</button><button type="button" class="btn outline" data-sort="openAlbums">Open albums</button></div><pre data-sort="albumPreviewText" style="max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     dlg.append(albumPanel);
+    const movePanel=document.createElement('section');
+    movePanel.innerHTML='<h3>Physical sorting readiness (read-only)</h3><p class="field-help">Select exactly one current accepted saved decision. Inspect live file identity, folder ancestry, ownership, destination collisions and typed Manifest location cells. This is a diagnostic, not permission to move. Inventory rules and category reconciliation still require separate approval.</p><div class="dialog-actions"><button type="button" class="btn outline" data-sort="moveAudit">Check move readiness</button></div><pre data-sort="moveAuditText" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto"></pre>';
+    dlg.append(movePanel);
     document.body.append(dlg);
     const filters=document.createElement('div');
     filters.innerHTML='<label class="field-label">Decision state in preview<select class="field" data-sort="decisionFilter"><option value="all">Any decision</option><option value="undecided">Undecided</option><option value="accepted">Accepted (current)</option><option value="rejected">Rejected (current)</option><option value="stale">Stale</option></select></label>';
@@ -12622,7 +12712,23 @@ async function nativeMediaPost(route,body,signal){
     const el=n=>dlg.querySelector('[data-sort="'+n+'"]');
     el('results').multiple=true;
     let ctx=null,epoch=0,raw=null,rules=[],taxonomy=[],result=null,offset=0,busy=false,decisionRaw=null,decisions=[],previewStamp='';
-    let smartPlan=null,albumPlan=null;
+    let smartPlan=null,albumPlan=null,moveController=null;
+    function clearMoveAudit(){moveController?.abort();moveController=null;el('moveAuditText').textContent='';}
+    async function checkMoveReadiness(){
+      if(busy)return;
+      clearMoveAudit();busy=true;controls();
+      const controller=new AbortController();moveController=controller;
+      try{
+        const ids=albumIds();if(ids.length!==1)throw Error('Select one current accepted saved decision.');
+        const plan=albumInputs(),row=freshRows()(ids[0]),source=taxonomy.find(f=>f.path===row.item.folder),dest=taxonomy.find(f=>f.id===plan.rows[0].destination),initial=stamp();
+        const guard=()=>{check();if(controller.signal.aborted||stamp()!==initial||albumInputs().evidence!==plan.evidence)throw Error('Review context changed; repeat the check.');};
+        el('moveAuditText').textContent='Reading live metadata and inventory cells…';
+        const result=await sortMoveReadOnly(row.item,source,dest,taxonomy,ctx.sheetId,guard,url=>sortMoveGet(url,controller.signal));
+        guard();
+        el('moveAuditText').textContent='Observed checks passed (not move authorization).\nSource: '+source.path+'\nDestination: '+dest.path+'\nManifest row: '+result.sheet.manifestRow+'\nCurrent category: '+result.sheet.category+'\nSearch Index: location formula linkage confirmed.\nRead-token capability hints: '+(result.file.capabilityHints?'reported available':'not confirmed')+'\nBLOCKED: actual moves disabled; policy approval, destination category mapping, journal, write authorization and recovery not implemented.';
+      }catch(e){if(!controller.signal.aborted)el('moveAuditText').textContent='Readiness blocked: '+e.message+'\nNo changes made.';}
+      finally{if(moveController===controller)moveController=null;busy=false;controls();}
+    }
     function clearAlbumPlan(){albumPlan=null;el('albumPreviewText').textContent='';controls();}
     const albumIds=()=>Array.from(el('history').selectedOptions).map(o=>o.value);
     function albumBaseline(){
@@ -12724,7 +12830,7 @@ async function nativeMediaPost(route,body,signal){
         if(filter!=='all'&&filter!==status||needle&&!sortText(name+' '+(dest||'')).includes(needle))continue;
         el('history').append(new Option(status+' · '+name+(dest?' → '+dest:''),d.id));
       }
-      el('decisionCount').textContent=decisions.length+' / '+SORT_DECISION_LIMIT+' stored · '+counts.accepted+' accepted · '+counts.rejected+' rejected · '+counts.stale+' stale · '+el('history').options.length+' shown';clearAlbumPlan();
+      el('decisionCount').textContent=decisions.length+' / '+SORT_DECISION_LIMIT+' stored · '+counts.accepted+' accepted · '+counts.rejected+' rejected · '+counts.stale+' stale · '+el('history').options.length+' shown';clearAlbumPlan();clearMoveAudit();
     }
     function destinationEditor(){
       const rows=selected();el('decisionDestination').replaceChildren(new Option('Choose a matching destination',''));
@@ -12756,6 +12862,7 @@ async function nativeMediaPost(route,body,signal){
       el('smartName').disabled=!ready;el('smartPreview').disabled=!ready||!rules.some(r=>r.folderId===el('folder').value);el('smartSave').disabled=!ready||!smartPlan;
       for(const n of ['decisionFilter','historyFilter','historyQuery','albumName','openAlbums'])el(n).disabled=!ready;
       el('albumPreview').disabled=!ready||!albumIds().length;el('albumCreate').disabled=!ready||!albumPlan;
+      el('moveAudit').disabled=!ready||albumIds().length!==1;
     }
     function clearResults(){result=null;offset=0;previewStamp='';el('results').replaceChildren();el('decisionDestination').replaceChildren();el('counts').textContent='';el('detail').textContent='';el('collections').textContent='';controls();}
     function editor(){
@@ -12773,7 +12880,7 @@ async function nativeMediaPost(route,body,signal){
       el('inactive').textContent=compiled.inactive.length?compiled.inactive.length+' disabled rules:\n'+compiled.inactive.map(r=>r.path).join('\n'):'';
       el('taxonomy').textContent=taxonomy.map(f=>f.path+' · '+(counts.get(f.path)||0)+' media').join('\n')||'No uniquely mapped non-root folders.';
       el('status').textContent=taxonomy.length+' mapped folders · '+rules.length+' / 40 local rules · Discovery '+state.lastDiscoveryAt+'. No cloud changes.';
-      editor();clearResults();renderHistory();clearSmartPlan();controls();
+      editor();clearResults();renderHistory();clearSmartPlan();clearMoveAudit();controls();
     }
     function approvedItems(){
       return state.images.filter(i=>!i.demo).map(i=>({...i,stage:reviewStage(i),description:effectiveDescription(i),tags:effectiveTags(i),favorite:state.favorites.has(i.id)}));
@@ -12860,13 +12967,13 @@ async function nativeMediaPost(route,body,signal){
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
     function clear(){
       ctx=null;raw=null;rules=[];taxonomy=[];result=null;offset=0;decisionRaw=null;decisions=[];previewStamp='';
-      el('history').replaceChildren();el('decisionDestination').replaceChildren();el('decisionCount').textContent='';smartPlan=null;el('smartName').value='';el('smartPreviewText').textContent='';albumPlan=null;el('albumName').value='';el('albumPreviewText').textContent='';el('historyQuery').value='';el('historyFilter').value='all';el('decisionFilter').value='all';
+      clearMoveAudit();el('history').replaceChildren();el('decisionDestination').replaceChildren();el('decisionCount').textContent='';smartPlan=null;el('smartName').value='';el('smartPreviewText').textContent='';albumPlan=null;el('albumName').value='';el('albumPreviewText').textContent='';el('historyQuery').value='';el('historyFilter').value='all';el('decisionFilter').value='all';
       for(const n of ['folder','results'])el(n).replaceChildren();
       for(const n of ['status','counts','detail','collections','taxonomy','inactive'])el(n).textContent='';
       el('aliases').value='';el('query').value='';controls();
     }
     sortingCloseForAuth=()=>{if(dlg.open)dlg.close();clear();};
-    btn.addEventListener('click',()=>{if(busy||dlg.open)return;clear();dlg.showModal();try{ctx=aiReviewWorkspace();epoch=state.authEpoch;reload();}catch(e){ctx=null;el('status').textContent=e.message;controls();}});
+    sortingOpen=()=>{if(busy||dlg.open)return;clear();dlg.showModal();try{ctx=aiReviewWorkspace();epoch=state.authEpoch;reload();}catch(e){ctx=null;el('status').textContent=e.message;controls();}};
     el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
     el('folder').addEventListener('change',()=>safe(()=>{editor();clearSmartPlan();}));
     el('smartName').addEventListener('input',clearSmartPlan);
@@ -12880,7 +12987,8 @@ async function nativeMediaPost(route,body,signal){
     el('next').addEventListener('click',()=>safe(()=>scan(offset+SORT_PREVIEW_LIMIT)));
     el('results').addEventListener('change',()=>safe(()=>{showResult();destinationEditor();}));
     el('decisionDestination').addEventListener('change',controls);
-    el('history').addEventListener('change',clearAlbumPlan);
+    el('history').addEventListener('change',()=>{clearAlbumPlan();clearMoveAudit();});
+    el('moveAudit').addEventListener('click',()=>void checkMoveReadiness());
     el('albumName').addEventListener('input',clearAlbumPlan);
     el('albumPreview').addEventListener('click',()=>safe(previewAlbum));
     el('albumCreate').addEventListener('click',()=>void createAlbum());
@@ -12902,6 +13010,9 @@ async function nativeMediaPost(route,body,signal){
     dlg.innerHTML='<div class="dialog-header"><div><p class="eyebrow">AI · OWNER REVIEW</p><h2>AI Review workspace</h2></div><button class="icon-button" type="button" data-ar="close" aria-label="Close">×</button></div><p class="dialog-copy">Review each original and choose the exact fields to approve for a batch preview. Metadata-only selections can be staged in Sheet Approvals (maximum 10). Filename approval remains separate.</p><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"><label class="field-label">Find proposal<input class="field" data-ar="search" placeholder="Filename or folder"></label><label class="field-label">Status<select class="field" data-ar="filter"><option value="all">All</option><option value="pending">Pending</option><option value="attested">Owner reviewed locally</option><option value="stale">Stale</option><option value="blocked">Blocked</option></select></label><label class="field-label">Preview limit<select class="field" data-ar="limit"><option>5</option><option selected>10</option><option>25</option></select></label></div><p data-ar="status" role="status" aria-live="polite"></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:18px"><div><label class="field-label">Proposals<select data-ar="list" class="field" size="10" style="width:100%;height:auto;min-height:180px"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="prev" type="button">Previous</button><button class="btn outline" data-ar="next" type="button">Next</button></div><p data-ar="selected"></p><button class="btn outline" data-ar="toggle" type="button">Add reviewed item to preview</button><button class="btn outline" data-ar="clear" type="button">Clear selection</button></div><div><p data-ar="source" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><img data-ar="image" alt="Verified source preview" style="display:none;max-width:100%;max-height:320px;object-fit:contain"><button class="btn outline" data-ar="load" type="button">Load original for review</button><p data-ar="before" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><label class="field-label">Proposed filename<input class="field" data-ar="name" maxlength="96"></label><label><input type="checkbox" data-ar="useName"> Include filename</label><label class="field-label">Proposed description<textarea class="field" data-ar="desc" rows="3" maxlength="2000"></textarea></label><label><input type="checkbox" data-ar="useDesc"> Include description</label><label class="field-label">Proposed tags<input class="field" data-ar="tags" maxlength="400"></label><label><input type="checkbox" data-ar="useTags"> Include tags</label><label class="field-label">Category (local only)<select class="field" data-ar="category"><option>illustration</option><option>photograph</option><option>comic</option><option>screenshot</option><option>document</option><option>other</option></select></label><label><input type="checkbox" data-ar="attest"> I inspected this image and checked the selected fields, including any existing values they would replace.</label><div class="dialog-actions"><button class="btn outline" data-ar="save" type="button">Save draft edits</button><button class="btn primary" data-ar="review" type="button">Save individual review evidence</button><button class="btn outline" data-ar="revoke" type="button">Revoke review evidence</button></div></div></div><hr><button class="btn primary" data-ar="preview" type="button">Verify selected batch (read-only)</button><button class="btn outline" data-ar="stageMeta" type="button" disabled>Stage verified metadata batch</button><button class="btn outline" data-ar="stageNames" type="button" disabled>Stage verified filenames (max 5)</button><button class="btn outline" data-ar="export" type="button">Export review evidence</button><button class="btn outline" data-ar="receipts" type="button">Export metadata receipts</button><details open><summary>Metadata receipt recovery</summary><p class="field-help">Inspect uncertain submissions using read-only Sheet checks. Matching values do not prove who wrote them. Mixed or conflicting rows remain blocked. No automatic retry, restore or new undo record.</p><label class="field-label">Saved receipt<select class="field" data-ar="receiptList"></select></label><div class="dialog-actions"><button class="btn outline" data-ar="observeReceipt" type="button">Check live receipt</button><button class="btn outline" data-ar="resolveReceipt" type="button" disabled>Record observed match</button></div><p data-ar="receiptStatus" role="status" class="field-help"></p><pre data-ar="receiptDiff" style="max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre></details><pre data-ar="diff" style="max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     document.body.append(dlg);
     const el=n=>dlg.querySelector('[data-ar="'+n+'"]');
+    const advancedSort=document.createElement('details');
+    advancedSort.innerHTML='<summary>Advanced organization tools</summary><p class="field-help">Optional saved classification rules, local sorting decisions, fixed albums and move-readiness diagnostics. Existing rules and decisions are preserved.</p><button class="btn outline" type="button" data-ar="advancedSort">Open advanced sorting</button>';
+    dlg.append(advancedSort);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
     const key=()=> 'jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId;
@@ -12919,6 +13030,7 @@ async function nativeMediaPost(route,body,signal){
       el('preview').disabled=busy||!selection.size;
       el('stageMeta').disabled=busy||!verifiedBatch||verifiedBatch.length>10||verifiedBatch.some(x=>x.fields.filename);
       el('stageNames').disabled=busy||!verifiedBatch||verifiedBatch.length>AI_RENAME_BATCH_LIMIT||verifiedBatch.some(x=>!x.fields.filename||x.fields.description||x.fields.tags);
+      el('advancedSort').disabled=busy||!sortingOpen;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13116,8 +13228,9 @@ async function nativeMediaPost(route,body,signal){
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
     function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
-    aiApprovalOpen=()=>{if(busy||dlg.open)return;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
+    aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
+    el('advancedSort').addEventListener('click',()=>safe(()=>{check();if(!sortingOpen)return;if((selection.size||opened)&&!confirm('Open advanced sorting? Current unsaved review edits and batch selection will be cleared. Saved drafts and review evidence are retained.'))return;dlg.close();sortingOpen();}));
     for(const n of ['search','filter'])el(n).addEventListener('input',()=>safe(()=>refresh(el('list').value)));
     el('limit').addEventListener('change',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('list').addEventListener('change',()=>safe(showItem));
