@@ -169,7 +169,7 @@ async function verifyPolicyAndProtection(p,ctx,readSheet,guard){
 }
 // The transport is injected and must not retry mutation calls. All URLs and bodies
 // are constructed here from a validated plan; no arbitrary write endpoint.
-function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate}){
+function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate,revalidateSync}){
  const p=validatePlan(plan,ctx),q=requestPlan(p,ctx),journal=storageAdapter(storage,ctx,guard);
  const read=()=>readObservation(p,ctx,readDrive,readSheet,guard);
  return {...journal,guard,confirm,now,read,
@@ -180,11 +180,13 @@ function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,wri
   },
   async move(){
    await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+   if(JSON.stringify(validatePlan(await revalidate(),ctx))!==JSON.stringify(p))throw Error('Move preview changed before parent update.');guard();
    const {file,row}=await read();if(observe(p,file,row).status!=='observed-before')throw Error('Live move baseline changed.');
    guard();await writeDrive(q.move);guard();
   },
   async sync(){
    await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+   await revalidateSync();guard();
    const raw=journal.load(),j=journalParse(raw,ctx),{file,row}=await read();
    const seen=observe(p,file,row);
    if(j?.phase!=='sheet-submitting'||JSON.stringify(j.plan)!==JSON.stringify(p)||seen.status!=='drive-only'||seen.version!==j.driveVersion)throw Error('Live synchronization baseline changed.');
