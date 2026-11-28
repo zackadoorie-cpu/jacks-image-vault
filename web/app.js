@@ -8098,6 +8098,7 @@
       const readback=await driveRenameLiveFile(entry.fileId,driveToken);
       if(!driveRename.driveRenameVerified(drivePlan,readback))
         throw new Error('Drive read-back did not verify new filename and parent folder.');
+      if(!smartSession(ctx,epoch))throw Error('Account or view changed during Drive readback. Inspect the original journal before retrying.');
       verified=true;
       smartMove(entry.fileId,'drive-verified','Real Drive name verified; Sheet reconciliation is pending.');
       if(!logActivity('drive-rename',{fileId:entry.fileId,count:1,
@@ -8118,6 +8119,7 @@
       buildFolderIndex();
       await smartSyncSheet(entry,reconcilePlan,sheetToken,tabIds,readback.version,{baseline:sheet});
     }catch(error){
+      if(!smartSession(ctx,epoch))throw error;
       if(submitted&&!verified){
         try{smartMove(entry.fileId,'drive-uncertain',
           'Drive PATCH may have happened. Inspect the real file, never retry blindly.');}catch{}

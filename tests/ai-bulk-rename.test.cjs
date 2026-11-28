@@ -40,3 +40,37 @@ test('bulk stage does not write, and each attempted AI rename retains existing l
  assert.match(apply,/await smartSyncSheet/);
  assert.match(apply,/batch\.filter/);
 });
+
+async function simulateRenameBatch(mode){
+ const {batch,items}=fixture(5),entries=f.aiRenameBatchEntries(batch,items,folders,ctx,[]);
+ const prepared={ctx,selection:batch.map(x=>x.p.id),entries:entries.map((entry,i)=>({entry,aiEvidence:batch[i].e,aiProposal:batch[i].p,aiTabID:42}))};
+ const state={smartBusy:false,renameBusy:false,sheetWriteBusy:false,smartPreview:prepared,smartSelected:new Set(prepared.selection),smartJournal:queue.smartRenameEmpty(ctx.account,ctx.sheetId),authEpoch:1,view:'filename-review'};
+ let attempts=[],confirmations=0,grants=0;
+ const sandbox={state,AI_RENAME_BATCH_LIMIT:5,smartRenameQueue:queue,aiSmartSelection:{batch,ctx},activityContext:()=>ctx,smartSession:()=>true,renderSmartQueue:()=>{},renderFilenameReview:()=>{},
+ confirm:()=>++confirmations!==2||mode!=='cancel',driveRenameAuthorize:async()=>{grants++;return 'mock';},sheetWriteAuthorize:async()=>{grants++;return 'mock';},
+ smartCheckWriteIdentity:async()=>{if(mode==='wrong-account')throw Error('wrong account');},reconcileTabIDs:async()=>({manifestId:mode==='tab-drift'?43:42,indexId:44}),
+ aiRenameSelectionCheck:()=>{},smartJournalEntry:id=>state.smartJournal.entries.find(x=>x.fileId===id),smartStoreJournal:log=>{state.smartJournal=log;},
+ smartApplyOne:async item=>{
+   attempts.push(item.entry.fileId);
+   if(mode==='conflict'&&attempts.length===3)throw Error('conflict');
+   state.smartJournal=f.aiRenameJournalAppend(state.smartJournal,item.entry,ctx,queue);
+   state.smartJournal=queue.smartRenameMove(state.smartJournal,item.entry.fileId,'drive-submitting');
+   if(mode==='lost'&&attempts.length===3){state.smartJournal=queue.smartRenameMove(state.smartJournal,item.entry.fileId,'drive-uncertain');throw Error('lost');}
+   state.smartJournal=queue.smartRenameMove(state.smartJournal,item.entry.fileId,'drive-verified');
+   state.smartJournal=queue.smartRenameMove(state.smartJournal,item.entry.fileId,'synced');
+   state.smartSelected.delete(item.entry.fileId);
+ }
+ };
+ const source=app.slice(app.indexOf('  async function smartApproveSelected('),app.indexOf('  async function smartResumeSheet('));
+ const approve=vm.runInNewContext(source+'\nsmartApproveSelected',sandbox);
+ await approve(true);return {attempts,grants,journal:state.smartJournal.entries,busy:state.smartBusy,message:state.smartMessage};
+}
+test('mocked batch controller stops on conflict or lost response; unattempted rows are not journaled',async()=>{
+ const ok=await simulateRenameBatch('ok');assert.equal(ok.attempts.length,5);assert.equal(ok.journal.length,5);assert.ok(ok.journal.every(x=>x.status==='synced'));
+ for(const mode of ['cancel','wrong-account','tab-drift']){
+  const r=await simulateRenameBatch(mode);assert.equal(r.attempts.length,0);assert.equal(r.journal.length,0);assert.equal(r.busy,false);
+ }
+ for(const mode of ['conflict','lost']){
+  const r=await simulateRenameBatch(mode);assert.equal(r.attempts.length,3);assert.equal(r.journal.filter(x=>x.status==='synced').length,2);assert.equal(r.journal.length,mode==='lost'?3:2);assert.match(r.message,/Queue STOPPED/);
+ }
+});
