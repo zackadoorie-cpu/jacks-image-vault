@@ -12607,7 +12607,68 @@ async function nativeMediaPost(route,body,signal){
       }
      };
     }
-    return {validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter};
+    
+    
+    // A single atomic archive-and-clear record in the existing journal key would
+    // break older clients. Instead archive first, then compare-and-clear active.
+    // Repeating after a crash between the two is idempotent.
+    const HISTORY_LIMIT=50,HISTORY_BYTES=600000;
+    function historyKey(ctx){return storageKey(ctx).replace('-journal-','-history-');}
+    function historyParse(raw,ctx){
+     if(raw===null)return [];
+     if(typeof raw!=='string'||raw.length>HISTORY_BYTES)throw Error('Invalid move history; preserve original.');
+     let h;try{h=JSON.parse(raw)}catch{throw Error('Unreadable move history; preserve original.');}
+     if(!h||h.schema!==1||h.account!==ctx.account||h.sheetId!==ctx.sheetId||!Array.isArray(h.entries)||h.entries.length>HISTORY_LIMIT)throw Error('Invalid move history workspace.');
+     const seen=new Set();
+     return h.entries.map(e=>{
+      const journal=journalParse(JSON.stringify(e.journal),ctx);
+      if(!journal||!['observed-before','observed-after'].includes(e.status)||!Number.isSafeInteger(e.at)||e.at<=0||!version(e.version)||
+        (e.status==='observed-before'?(e.version!==journal.plan.version||journal.phase!=='drive-submitting'):
+        BigInt(e.version)<=BigInt(journal.plan.version)||(journal.driveVersion!==null&&journal.driveVersion!==e.version)))throw Error('Invalid archived observation.');
+      const key=journalText(journal,ctx);if(seen.has(key))throw Error('Duplicate move history record.');seen.add(key);
+      return {journal,status:e.status,version:e.version,at:e.at};
+     });
+    }
+    function historyText(entries,ctx){
+     const raw=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,entries});historyParse(raw,ctx);return raw;
+    }
+    function archiveObservation(storage,ctx,expected,seen,at,guard){
+     const key=storageKey(ctx),hk=historyKey(ctx),j=journalParse(expected,ctx);
+     if(!j||!seen||seen.status!=='observed-after')throw Error('Only a matching final state may be archived; unresolved original or mixed states remain blocked.');
+     if(seen.status==='observed-before'&&j.phase!=='drive-submitting')throw Error('Previously verified move cannot be archived as original.');
+     if(seen.status==='observed-after'&&j.driveVersion!==null&&seen.version!==j.driveVersion)throw Error('Drive version changed.');
+     guard();if(storage.getItem(key)!==expected)throw Error('Active move journal changed.');
+     const raw=storage.getItem(hk),entries=historyParse(raw,ctx),canonical=journalText(j,ctx);
+     const prior=entries.find(e=>journalText(e.journal,ctx)===canonical);
+     if(prior&&(prior.status!==seen.status||prior.version!==seen.version))throw Error('Archived observation conflicts.');
+     if(!prior){
+      const next=historyText([...entries,{journal:j,status:seen.status,version:seen.version,at}],ctx);
+      guard();if(storage.getItem(hk)!==raw||storage.getItem(key)!==expected)throw Error('Move storage changed.');
+      storage.setItem(hk,next);if(storage.getItem(hk)!==next)throw Error('Move history persistence failed.');
+     }
+     guard();if(storage.getItem(key)!==expected)throw Error('Active move journal changed; archive retained.');
+     storage.removeItem(key);if(storage.getItem(key)!==null)throw Error('Active journal could not be cleared.');
+    }
+    async function recoverSheet(ctx,expected,{storage,guard,confirm,readDrive,readSheet,writeSheet,revalidateSync}){
+     const j=journalParse(expected,ctx);if(!j)throw Error('Missing active move journal.');
+     const p=j.plan,store=storageAdapter(storage,ctx,guard),q=requestPlan(p,ctx);
+     const check=()=>{guard();if(store.load()!==expected)throw Error('Active move journal changed.');};
+     const read=async()=>{check();const {file,row}=await readObservation(p,ctx,readDrive,readSheet,check);return recoveryObservation(j,ctx,file,row);};
+     check();await verifyGrants(ctx,readDrive,readSheet,check);await verifyPolicyAndProtection(p,ctx,readSheet,check);
+     const initial=await read();if(initial.status!=='drive-only')throw Error('Only an observed Drive-only move can be reconciled.');
+     if(!await confirm(p))return {status:'cancelled'};
+     check();await revalidateSync(p);check();await verifyPolicyAndProtection(p,ctx,readSheet,check);
+     const fresh=await read();if(fresh.status!=='drive-only'||fresh.version!==initial.version)throw Error('Recovery evidence changed.');
+     const next=journalText({...j,phase:'sheet-submitting',driveVersion:fresh.version},ctx);
+     store.save(next,expected);expected=next;check();
+     await writeSheet(q.sync);check();
+     const {file,row}=await readObservation(p,ctx,readDrive,readSheet,check);
+     const after=recoveryObservation(journalParse(next,ctx),ctx,file,row);
+     if(after.status!=='observed-after')throw Error('Recovery uncertain; do not retry blindly.');
+     store.save(journalText({...j,phase:'synced',driveVersion:fresh.version},ctx),next);
+     return {status:'synced'};
+    }
+    return {validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet};
   })();
   /* GENERATED AI MOVE TRANSACTION END */
   // Dedicated non-retrying move transport. Only descriptor builders supply mutation URLs.
@@ -13337,18 +13398,19 @@ async function nativeMediaPost(route,body,signal){
     const moveControls=document.createElement('div');
     moveControls.innerHTML='<label class="field-label">Destination (optional)<select class="field" data-ar="moveDestination"></select></label><button class="btn outline" type="button" data-ar="movePreview">Preview folder move (read-only)</button><pre data-ar="movePreviewText" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
     const moveExecution=document.createElement('div');
-    moveExecution.innerHTML='<button class="btn primary" type="button" data-ar="moveApply">Move one file and sync inventory</button><details><summary>Move recovery</summary><p class="field-help">One pilot transaction at a time. A saved journal blocks another move, even after completion, until recovery/archive support is available. No automatic retry or undo.</p><button class="btn outline" type="button" data-ar="moveObserve">Check saved move record</button><pre data-ar="moveReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>';
+    moveExecution.innerHTML='<button class="btn primary" type="button" data-ar="moveApply">Move one file and sync inventory</button><details><summary>Move recovery</summary><p class="field-help">Check the live result. Archive a matching final state to unlock the next move, or explicitly reconcile a verified Drive-only result. No automatic retry or undo.</p><button class="btn outline" type="button" data-ar="moveObserve">Check saved move record</button><button class="btn outline" type="button" data-ar="moveArchive">Archive verified final state</button><button class="btn outline" type="button" data-ar="moveRepair">Reconcile inventory only</button><button class="btn outline" type="button" data-ar="moveHistory">Export move history</button><pre data-ar="moveReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>';
     moveControls.append(moveExecution);
     destinationPanel.append(moveControls);
     el('category').closest('label').after(destinationPanel);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
-    let movePrepared=null;
+    let movePrepared=null,moveSeen=null;
     function clearMovePreview(){movePrepared=null;el('movePreviewText').textContent='';}
     function moveJournal(){
       check();return aiMoveTransaction.journalParse(localStorage.getItem(aiMoveTransaction.storageKey(ctx)),ctx);
     }
     function showMoveJournal(){
+      moveSeen=null;
       try{const j=moveJournal();el('moveReceipt').textContent=j?j.phase+' · '+j.plan.name+'\n'+j.plan.source.path+' → '+j.plan.destination.path+'\nCheck live state before any further action.':'No saved move record.';}catch(e){el('moveReceipt').textContent=e.message;}
     }
     function resetMoveChoices(p=null){
@@ -13381,6 +13443,9 @@ async function nativeMediaPost(route,body,signal){
       let journalClear=false;try{journalClear=!!ctx&&!moveJournal();}catch{}
       el('moveApply').disabled=busy||!movePrepared||!journalClear;
       el('moveObserve').disabled=busy||!ctx;
+      el('moveArchive').disabled=busy||!ctx||moveSeen?.seen.status!=='observed-after';
+      el('moveRepair').disabled=busy||!ctx||moveSeen?.seen.status!=='drive-only';
+      el('moveHistory').disabled=busy||!ctx;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13446,11 +13511,63 @@ async function nativeMediaPost(route,body,signal){
         await locked(async()=>{
           check();
           if(action==='moveObserve'){
-            const j=moveJournal();if(!j){showMoveJournal();return;}
+            moveSeen=null;const j=moveJournal();if(!j){showMoveJournal();return;}
+            const raw=localStorage.getItem(aiMoveTransaction.storageKey(ctx));
             const verify=()=>{check();if(t!==ticket||JSON.stringify(moveJournal())!==JSON.stringify(j))throw Error('Move journal changed. Check again.');};
             const {file,row}=await aiMoveTransaction.readObservation(j.plan,ctx,url=>googleGet(url),url=>googleGet(url),verify);
             const seen=aiMoveTransaction.recoveryObservation(j,ctx,file,row);verify();
+            moveSeen={raw,seen};
             el('moveReceipt').textContent=j.phase+' · '+j.plan.name+'\nObserved live state: '+seen.status+'\nDrive: '+seen.drive+' · Manifest: '+seen.sheet+'\nThis does not establish who made the changes. No changes made; journal retained.';
+            return;
+          }
+          if(action==='moveHistory'){
+            const raw=localStorage.getItem(aiMoveTransaction.historyKey(ctx)),entries=aiMoveTransaction.historyParse(raw,ctx);
+            const payload=aiMoveTransaction.historyText(entries,ctx);
+            const u=URL.createObjectURL(new Blob([payload],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='image-vault-move-history.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);return;
+          }
+          if(action==='moveArchive'||action==='moveRepair'){
+            const previous=moveSeen,j=moveJournal(),workspace={...ctx};
+            if(!previous||!j)throw Error('Check the saved move record first.');
+            const k=aiMoveTransaction.storageKey(workspace);
+            const guard=()=>{check();if(t!==ticket)throw Error('Recovery context changed.');};
+            const unchanged=()=>{guard();if(localStorage.getItem(k)!==previous.raw)throw Error('Active move journal changed. Check again.');};
+            unchanged();
+            if(action==='moveArchive'){
+              if(previous.seen.status!=='observed-after'||!confirm('Archive the observed final state for "'+j.plan.name+'"? This preserves the record and unlocks the next move. No cloud changes.'))return;
+              const {file,row}=await aiMoveTransaction.readObservation(j.plan,workspace,url=>googleGet(url),url=>googleGet(url),unchanged);
+              const seen=aiMoveTransaction.recoveryObservation(j,workspace,file,row);
+              if(JSON.stringify(seen)!==JSON.stringify(previous.seen))throw Error('Live evidence changed. Check again.');
+              aiMoveTransaction.archiveObservation(localStorage,workspace,previous.raw,seen,Date.now(),unchanged);
+              showMoveJournal();el('moveReceipt').textContent='Final state archived locally. Refresh catalog before the next move.';clearMovePreview();return;
+            }
+            if(previous.seen.status!=='drive-only')throw Error('Only a verified Drive-only result can be reconciled.');
+            if(state.renameBusy||state.smartBusy||state.sheetWriteBusy||state.catalogBusy)throw Error('Finish other active operations first.');
+            if(!state.lastDiscoveryAt||state.discoveryError)throw Error('Verify Drive folders first.');
+            const plan=j.plan,taxonomy=sortTaxonomy(state.folderSources,state.libraryRoots),source=taxonomy.find(f=>f.id===plan.source.id&&f.path===plan.source.path),dest=taxonomy.find(f=>f.id===plan.destination.id&&f.path===plan.destination.path);
+            if(!source||!dest||source.rootId!==dest.rootId)throw Error('Original folder mappings cannot be verified.');
+            const stamp=JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,taxonomy]);
+            const stable=()=>{guard();if(state.discoveryError||JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,sortTaxonomy(state.folderSources,state.libraryRoots)])!==stamp)throw Error('Folder evidence changed.');};
+            await aiMoveTransaction.verifyPolicyAndProtection(plan,workspace,url=>googleGet(url),unchanged);
+            if(!confirm('Request temporary Sheets edit permission to repair only the two saved Manifest cells? The original file will not be moved again.'))return;
+            state.sheetWriteBusy=true;state.renameBusy=true;state.smartBusy=true;
+            let token='';
+            try{
+              token=await sheetWriteAuthorize('smartSheetDesktop');unchanged();
+              const readDrive=url=>googleGet(url),readSheet=url=>aiMoveTransport(url,token);
+              const outcome=await aiMoveTransaction.recoverSheet(workspace,previous.raw,{
+                storage:localStorage,guard:stable,readDrive,readSheet,writeSheet:q=>aiMoveTransport(q.url,token,q),
+                confirm:()=>confirm('FINAL RECOVERY APPROVAL: Update only Manifest B'+plan.row+' and L'+plan.row+' to the verified destination for "'+plan.name+'"? No Drive mutation.'),
+                revalidateSync:async()=>{
+                  const item={id:plan.fileId,manifestRow:plan.row};
+                  const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,plan.before.L,stable,readSheet);
+                  if(catalog.manifestTabId!==plan.manifestTabId||catalog.category!==plan.after.L||catalog.evidenceRows!==plan.categoryEvidenceRows)throw Error('Destination category evidence changed.');
+                  const chain=sortMoveFolderChain(dest,taxonomy),live=[];
+                  for(const folder of chain){stable();live.push(await readDrive('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(folder.id)+'?'+new URLSearchParams({fields:'id,name,mimeType,parents,trashed,ownedByMe,shared,driveId',supportsAllDrives:'true'})));stable();}
+                  sortMoveFolderCheck(chain,live);
+                }
+              });
+              showMoveJournal();el('moveReceipt').textContent=outcome.status==='synced'?'Manifest synchronization verified. Check live state and archive to unlock the next move.':'Recovery cancelled. Journal retained.';
+            }finally{token='';state.sheetWriteBusy=false;state.renameBusy=false;state.smartBusy=false;}
             return;
           }
           if(action==='moveApply'){
@@ -13674,11 +13791,11 @@ async function nativeMediaPost(route,body,signal){
             refresh(p.id);el('status').textContent='Individual owner review saved locally. Add this item to a batch preview.';return;
           }
         });
-      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';if((action==='moveApply'||action==='moveObserve')&&t===ticket){clearMovePreview();el('movePreviewText').textContent='Move operation stopped: '+e.message+' Check saved move record; never retry blindly.';showMoveJournal();}}
+      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';if(['moveApply','moveObserve','moveArchive','moveRepair','moveHistory'].includes(action)&&t===ticket){clearMovePreview();el('movePreviewText').textContent='Move operation stopped: '+e.message+' Check saved move record; never retry blindly.';showMoveJournal();}}
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';el('moveReceipt').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;moveSeen=null;el('folderSuggestion').textContent='';el('moveReceipt').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -13691,7 +13808,7 @@ async function nativeMediaPost(route,body,signal){
     el('attest').addEventListener('change',controls);
     el('moveDestination').addEventListener('change',()=>{clearMovePreview();controls();});
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview','moveApply','moveObserve'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview','moveApply','moveObserve','moveArchive','moveRepair','moveHistory'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
