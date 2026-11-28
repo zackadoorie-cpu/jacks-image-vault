@@ -256,4 +256,21 @@ async function recoverSheet(ctx,expected,{storage,guard,confirm,readDrive,readSh
  return {status:'synced'};
 }
 
-module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet};
+
+// Undo is a new, separately approved journaled reverse move. Never reverse
+// an uncertain archived observation or skip intervening moves of the same ID.
+function undoCandidate(raw,ctx,index){
+ const entries=historyParse(raw,ctx),e=entries[index];
+ if(!Number.isSafeInteger(index)||index<0||!e||e.status!=='observed-after'||e.journal.phase!=='synced'||e.version!==e.journal.driveVersion)throw Error('Only a verified synchronized move may be reversed.');
+ if(entries.slice(index+1).some(x=>x.journal.plan.fileId===e.journal.plan.fileId))throw Error('A later move exists for this file. Select the latest record.');
+ return e;
+}
+function undoPlan(raw,ctx,index,observed,catalog){
+ const e=undoCandidate(raw,ctx,index),p=e.journal.plan;
+ if(observed?.file?.version!==e.version||typeof observed.file.checksum!=='string'||observed.file.checksum.toLowerCase()!==p.checksum||
+ observed.sheet?.manifestRow!==p.row||observed.sheet.category!==p.after.L||observed.sheet.indexDerived!==true||
+ catalog?.manifestTabId!==p.manifestTabId||catalog.category!==p.before.L||!Number.isSafeInteger(catalog.evidenceRows)||catalog.evidenceRows<1)throw Error('Original or destination evidence changed; undo blocked.');
+ return validatePlan({...p,version:e.version,source:p.destination,destination:p.source,before:p.after,after:p.before,categoryEvidenceRows:catalog.evidenceRows},ctx);
+}
+
+module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet,undoCandidate,undoPlan};
