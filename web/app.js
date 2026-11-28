@@ -13108,7 +13108,7 @@ async function nativeMediaPost(route,body,signal){
   }
   function aiMovePreviewPlan(ctx,p,item,source,dest,observed,catalog){
     if(!sortID(ctx?.account)||!sortID(ctx?.sheetId)||p.id!==item.id||item.folder!==source.path||source.id===dest.id||source.rootId!==dest.rootId||observed.file.version!==p.version||observed.sheet.manifestRow!==p.row||!observed.sheet.indexDerived||!Number.isSafeInteger(catalog.manifestTabId)||!catalog.evidenceRows)throw Error('Move evidence changed or incomplete.');
-    return {schema:1,kind:'read-only-preview',account:ctx.account,sheetId:ctx.sheetId,manifestTabId:catalog.manifestTabId,fileId:item.id,name:item.name,version:observed.file.version,checksum:observed.file.checksum,source:{id:source.id,path:source.path},destination:{id:dest.id,path:dest.path},row:p.row,
+    return {schema:1,kind:'read-only-preview',account:ctx.account,sheetId:ctx.sheetId,manifestTabId:catalog.manifestTabId,fileId:item.id,name:item.name,mime:item.mime,size:item.size,version:observed.file.version,checksum:observed.file.checksum,source:{id:source.id,path:source.path},destination:{id:dest.id,path:dest.path},row:p.row,
       before:{B:source.path,L:observed.sheet.category},after:{B:dest.path,L:catalog.category},categoryEvidenceRows:catalog.evidenceRows,capabilityHints:observed.file.capabilityHints};
   }
   function initAiApprovalWorkspace(){
