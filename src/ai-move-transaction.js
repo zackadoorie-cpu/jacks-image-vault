@@ -195,4 +195,65 @@ function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,wri
  };
 }
 
-module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter};
+
+// A single atomic archive-and-clear record in the existing journal key would
+// break older clients. Instead archive first, then compare-and-clear active.
+// Repeating after a crash between the two is idempotent.
+const HISTORY_LIMIT=50,HISTORY_BYTES=600000;
+function historyKey(ctx){return storageKey(ctx).replace('-journal-','-history-');}
+function historyParse(raw,ctx){
+ if(raw===null)return [];
+ if(typeof raw!=='string'||raw.length>HISTORY_BYTES)throw Error('Invalid move history; preserve original.');
+ let h;try{h=JSON.parse(raw)}catch{throw Error('Unreadable move history; preserve original.');}
+ if(!h||h.schema!==1||h.account!==ctx.account||h.sheetId!==ctx.sheetId||!Array.isArray(h.entries)||h.entries.length>HISTORY_LIMIT)throw Error('Invalid move history workspace.');
+ const seen=new Set();
+ return h.entries.map(e=>{
+  const journal=journalParse(JSON.stringify(e.journal),ctx);
+  if(!journal||!['observed-before','observed-after'].includes(e.status)||!Number.isSafeInteger(e.at)||e.at<=0||!version(e.version)||
+    (e.status==='observed-before'?(e.version!==journal.plan.version||journal.phase!=='drive-submitting'):
+    BigInt(e.version)<=BigInt(journal.plan.version)||(journal.driveVersion!==null&&journal.driveVersion!==e.version)))throw Error('Invalid archived observation.');
+  const key=journalText(journal,ctx);if(seen.has(key))throw Error('Duplicate move history record.');seen.add(key);
+  return {journal,status:e.status,version:e.version,at:e.at};
+ });
+}
+function historyText(entries,ctx){
+ const raw=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,entries});historyParse(raw,ctx);return raw;
+}
+function archiveObservation(storage,ctx,expected,seen,at,guard){
+ const key=storageKey(ctx),hk=historyKey(ctx),j=journalParse(expected,ctx);
+ if(!j||!seen||!['observed-before','observed-after'].includes(seen.status))throw Error('Only matching original or final states may be archived.');
+ if(seen.status==='observed-before'&&j.phase!=='drive-submitting')throw Error('Previously verified move cannot be archived as original.');
+ if(seen.status==='observed-after'&&j.driveVersion!==null&&seen.version!==j.driveVersion)throw Error('Drive version changed.');
+ guard();if(storage.getItem(key)!==expected)throw Error('Active move journal changed.');
+ const raw=storage.getItem(hk),entries=historyParse(raw,ctx),canonical=journalText(j,ctx);
+ const prior=entries.find(e=>journalText(e.journal,ctx)===canonical);
+ if(prior&&(prior.status!==seen.status||prior.version!==seen.version))throw Error('Archived observation conflicts.');
+ if(!prior){
+  const next=historyText([...entries,{journal:j,status:seen.status,version:seen.version,at}],ctx);
+  guard();if(storage.getItem(hk)!==raw||storage.getItem(key)!==expected)throw Error('Move storage changed.');
+  storage.setItem(hk,next);if(storage.getItem(hk)!==next)throw Error('Move history persistence failed.');
+ }
+ guard();if(storage.getItem(key)!==expected)throw Error('Active move journal changed; archive retained.');
+ storage.removeItem(key);if(storage.getItem(key)!==null)throw Error('Active journal could not be cleared.');
+}
+async function recoverSheet(ctx,expected,{storage,guard,confirm,readDrive,readSheet,writeSheet,revalidateSync}){
+ const j=journalParse(expected,ctx);if(!j)throw Error('Missing active move journal.');
+ const p=j.plan,store=storageAdapter(storage,ctx,guard),q=requestPlan(p,ctx);
+ const check=()=>{guard();if(store.load()!==expected)throw Error('Active move journal changed.');};
+ const read=async()=>{check();const {file,row}=await readObservation(p,ctx,readDrive,readSheet,check);return recoveryObservation(j,ctx,file,row);};
+ check();await verifyGrants(ctx,readDrive,readSheet,check);await verifyPolicyAndProtection(p,ctx,readSheet,check);
+ const initial=await read();if(initial.status!=='drive-only')throw Error('Only an observed Drive-only move can be reconciled.');
+ if(!await confirm(p))return {status:'cancelled'};
+ check();await revalidateSync(p);check();await verifyPolicyAndProtection(p,ctx,readSheet,check);
+ const fresh=await read();if(fresh.status!=='drive-only'||fresh.version!==initial.version)throw Error('Recovery evidence changed.');
+ const next=journalText({...j,phase:'sheet-submitting',driveVersion:fresh.version},ctx);
+ store.save(next,expected);expected=next;check();
+ await writeSheet(q.sync);check();
+ const {file,row}=await readObservation(p,ctx,readDrive,readSheet,check);
+ const after=recoveryObservation(journalParse(next,ctx),ctx,file,row);
+ if(after.status!=='observed-after')throw Error('Recovery uncertain; do not retry blindly.');
+ store.save(journalText({...j,phase:'synced',driveVersion:fresh.version},ctx),next);
+ return {status:'synced'};
+}
+
+module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet};
