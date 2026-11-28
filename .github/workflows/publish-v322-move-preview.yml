@@ -1,0 +1,33 @@
+name: Publish v3.2.2 Move Preview and Recovery Foundation
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v322-move-preview.yml'
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'zackadoorie-cpu/jacks-image-vault' &&
+      startsWith(github.event.head_commit.message, 'release: v3.2.2 sorting')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify merged PR, successful CI, and exact approved source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view v3.2.2 --repo "$REPO" >/dev/null 2>&1; then exit 0; fi
+          if gh api "repos/$REPO/git/ref/tags/v3.2.2" >/dev/null 2>&1; then exit 1; fi
+          gh pr view 151 --repo "$REPO" --json state,mergedAt --jq 'select(.state == "MERGED" and .mergedAt != null) | .mergedAt' | grep -q .
+          test "$(gh api "repos/$REPO/actions/runs/46175385873" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/46175385873" --jq .head_sha)" = c42ac9c4114019c985bb198dd90f05cc4d9ec337
+          test "$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = d40962864ad6d5972b5b7599e93ff395c243a035
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$REPO" --ref main -f version=3.2.2
