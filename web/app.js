@@ -13059,7 +13059,7 @@ async function nativeMediaPost(route,body,signal){
     }
     function statusFor(p,ev){return aiApprovalStatus(p,state.images.find(i=>i.id===p.id),ev.find(x=>x.id===p.id));}
     function refresh(preferred=''){
-      check();verifiedBatch=null;el('diff').textContent='';clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
+      check();verifiedBatch=null;el('diff').textContent='';el('folderSuggestion').textContent='';clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
       for(const n of ['useName','useDesc','useTags'])el(n).checked=false;
       el('list').replaceChildren();const all=aiReviewRead(ctx),ev=evidence(),query=el('search').value.trim().toLowerCase(),filter=el('filter').value;
       for(const p of all){
