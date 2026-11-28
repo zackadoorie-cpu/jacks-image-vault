@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const app=fs.readFileSync(path.join(__dirname,'..','web/app.js'),'utf8'),approval=require('../src/sheet-approval.js');
-const f=vm.runInNewContext(app.slice(app.indexOf('  const AI_REVIEW_LIMIT='),app.indexOf('  function aiReviewWorkspace()'))+'\n({aiApprovalEvidence,aiMetadataDraft,aiMetadataPlans,aiMetadataReceiptParse,aiMetadataGridRows,aiMetadataObserve,aiMetadataResolve,aiMetadataRequireFreshEvidence})');
+const f=vm.runInNewContext(app.slice(app.indexOf('  const AI_REVIEW_LIMIT='),app.indexOf('  function aiReviewWorkspace()'))+'\n({aiApprovalEvidence,aiMetadataDraft,aiMetadataPlans,aiMetadataReceiptParse,aiMetadataGridRows,aiMetadataObserve,aiMetadataResolve,aiMetadataRequireFreshEvidence,aiMetadataRequests})');
 const ctx={account:'account000000001',sheetId:'sheet00000000001'};
 const p=(n=1)=>({id:'media0000000000'+n,row:n+2,original:'generated'+n+'.png',folder:'Art',mime:'image/png',size:100,version:'7',at:1000,model:'gemini-3.1-flash-lite',before:{fileId:'media0000000000'+n,description:'old',tags:'old tags',review:'pending'},note:null,filename:'New_'+n+'.png',description:'new description',tags:'new tags',category:'illustration'});
 const item=q=>({id:q.id,name:q.original,folder:q.folder,mime:q.mime,size:q.size,manifestRow:q.row});
@@ -101,4 +101,51 @@ test('recovery UI uses two read-only observations and never submits a write or c
  assert.equal((s.match(/await aiMetadataObserveReceipt/g)||[]).length,2);
  assert.match(s,/aiMetadataResolve/);assert.match(s,/confirm\(message/);
  assert.doesNotMatch(s,/method:\s*['"](?:POST|PATCH)|sheetWriteApply\(|logActivity\(|sheetUndoRequests/);
+});
+
+test('actual AI request filter does not write unselected or unchanged metadata cells',()=>{
+ const q=p(),plan=f.aiMetadataDraft(q,evidence(q),item(q),ctx,approval);
+ const request=f.aiMetadataRequests([plan],42,approval);
+ assert.deepEqual(Array.from(request.requests,x=>x.updateCells.start.columnIndex),[12,19]);
+ assert.throws(()=>f.aiMetadataRequests([plan,{...plan,fileId:'different00000001'}],42,approval));
+});
+async function simulateApply(mode,n=10){
+ const qs=Array.from({length:n},(_,i)=>p(i+1));
+ const plans=qs.map(q=>f.aiMetadataDraft(q,evidence(q),item(q),ctx,approval));
+ const state={connected:true,driveIdentity:ctx.account,config:{sheetId:ctx.sheetId},authEpoch:1,view:'sheet-write',sheetWriteBusy:false,images:qs.map(item),inventory:[],sheetWriteStaged:new Map(plans.map(p=>[p.fileId,p])),reviewEdits:new Map()};
+ let receipts=[],writes=0,checks=0,confirmations=0,undos=0,requests=[],sent=false;
+ const sandbox={state,sheetApproval:approval,aiMetadataRequests:f.aiMetadataRequests,renderSheetWrite:()=>{},updateReviewCounts:()=>{},crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},
+ confirm:()=>++confirmations===2?mode!=='cancel':true,
+ aiMetadataReady:()=>{if(receipts.some(r=>r.status==='pending'))throw Error('pending');return receipts;},
+ aiMetadataCheckPlan:()=>{if(mode==='stale')throw Error('stale');},
+ aiMetadataCheckLive:async(plan)=>{checks++;if(mode==='drift'&&checks>n)throw Error('Drive drift');return plan.aiNote;},
+ sheetWriteAuthorize:async()=>{if(mode==='denied')throw Error('denied');return 'fake';},
+ fetch:async()=>({ok:true,json:async()=>({user:{permissionId:mode==='wrong-account'?'wrong':ctx.account}})}),
+ sheetWriteManifestID:async()=>42,
+ aiMetadataReadExactRows:async(rows)=>{
+   if(mode==='bad-grid')throw Error('invalid grid');
+   return rows.map(row=>{const plan=plans.find(p=>p.row===row);return {fileId:plan.fileId,...(sent?plan.after:plan.before),...(sent&&mode==='readback'?{tags:'unexpected'}:{})};});
+ },
+ aiMetadataStoreReceipts:(_ctx,items)=>{if(mode==='storage')throw Error('storage unavailable');receipts=JSON.parse(JSON.stringify(items));},
+ aiMetadataReceipts:()=>receipts,
+ sheetWriteFetch:async(_url,_token,opts)=>{
+   assert.equal(opts.method,'POST');assert.equal(receipts.at(-1).status,'pending');writes++;sent=true;requests=opts.payload.requests;
+   if(mode==='lost')throw Error('connection lost');if(mode==='wrong-replies')return {replies:[]};
+   return {replies:requests.map(()=>({}))};
+ },
+ logActivity:(kind)=>{if(kind==='sheet-write')undos++;return true;}
+ };
+ const source=app.slice(app.indexOf('  async function sheetWriteApply('),app.indexOf('  function activityTitle('));
+ const apply=vm.runInNewContext(source+'\n sheetWriteApply',sandbox);
+ await apply(true);
+ return {writes,checks,receipts,undos,requests,staged:state.sheetWriteStaged.size,busy:state.sheetWriteBusy,message:state.sheetWriteMessage};
+}
+test('mocked production apply: success, cancellation, drift, identity, storage, response loss and readback',async()=>{
+ const ok=await simulateApply('ok');assert.equal(ok.writes,1);assert.equal(ok.checks,20);assert.equal(ok.requests.length,20);assert.equal(ok.undos,10);assert.equal(ok.staged,0);assert.equal(ok.receipts[0].status,'verified');
+ for(const mode of ['cancel','drift','stale','denied','wrong-account','storage','bad-grid']){
+  const r=await simulateApply(mode);assert.equal(r.writes,0,mode);assert.equal(r.undos,0,mode);assert.equal(r.busy,false,mode);
+ }
+ for(const mode of ['lost','wrong-replies','readback']){
+  const r=await simulateApply(mode);assert.equal(r.writes,1,mode);assert.equal(r.receipts[0].status,'pending',mode);assert.equal(r.undos,0,mode);assert.equal(r.staged,10,mode);assert.match(r.message,/WRITE MAY HAVE OCCURRED/);
+ }
 });

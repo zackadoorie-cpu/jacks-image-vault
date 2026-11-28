@@ -9124,6 +9124,7 @@
       !plans.length||plans.length>sheetApproval.SHEET_APPROVAL_LIMIT)return;
     const ctx={account:state.driveIdentity,sheetId:state.config.sheetId};
     const ai=plans.some(p=>p.aiEvidence);
+    if(ai&&(state.renameBusy||state.smartBusy)){state.sheetWriteMessage='Finish the active rename operation first.';renderSheetWrite();return;}
     if(ai&&!plans.every(p=>p.aiEvidence)){state.sheetWriteMessage='AI and ordinary metadata batches must remain separate.';renderSheetWrite();return;}
     if(ai&&!lockedAI){
       try{
@@ -9181,7 +9182,7 @@
       }
       if(epoch!==state.authEpoch||!state.connected||state.driveIdentity!==ctx.account||
          state.config.sheetId!==ctx.sheetId)throw new Error('Connection changed after confirmation.');
-      const update=sheetApproval.sheetApprovalRequests(plans,tabID);
+      const update=ai?aiMetadataRequests(plans,tabID,sheetApproval):sheetApproval.sheetApprovalRequests(plans,tabID);
       if(ai){
         for(const plan of plans)aiMetadataCheckPlan(plan,ctx,epoch);
         receipt={id:crypto.randomUUID(),status:'pending',at:Date.now(),tabID,changes:undoSnapshots};
@@ -12163,7 +12164,7 @@ async function nativeMediaPost(route,body,signal){
     const description=fields.description?q.description:q.before.description;
     const tags=fields.tags?q.tags:q.before.tags;
     if(description!==description.trim()||tags!==tags.trim()||!description||[description,tags].some(v=>v.startsWith('=')))throw Error('Exact reversible metadata is required; review whitespace or formula-like text manually.');
-    if(q.note&&(q.note.description!==description||q.note.tags!==tags))throw Error('Existing local review would hide the new metadata. Resolve it in the human review editor first.');
+    if(q.note&&(q.note.status!=='reviewed'||q.note.description!==description||q.note.tags!==tags))throw Error('Existing local review would hide the new metadata. Resolve it in the human review editor first.');
     const note={description,tags,status:'reviewed',updatedAt:e.at};
     const plan=approval.sheetApprovalDraft(item,note,q.before,ctx);
     return {...plan,aiEvidence:{id:e.id,snapshot:e.snapshot,at:e.at,fields},aiNote:note};
@@ -12176,6 +12177,19 @@ async function nativeMediaPost(route,body,signal){
       rows.add(p.row);ids.add(p.id);
       return aiMetadataDraft(p,e,items.find(i=>i.id===p.id),ctx,approval);
     });
+  }
+  function aiMetadataRequests(plans,tabID,approval){
+    const update=approval.sheetApprovalRequests(plans,tabID);
+    const byRow=new Map(plans.map(p=>[p.row-1,p]));
+    const columns={12:'description',13:'tags',19:'review'};
+    if(byRow.size!==plans.length)throw Error('Duplicate metadata row.');
+    const requests=update.requests.filter(r=>{
+      const start=r.updateCells.start,p=byRow.get(start.rowIndex),key=columns[start.columnIndex];
+      if(!p||!key)throw Error('Unexpected metadata target.');
+      return p.before[key]!==p.after[key];
+    });
+    if(!requests.length)throw Error('No metadata changes.');
+    return {...update,requests};
   }
   function aiMetadataReceiptParse(raw,ctx){
     if(raw===null)return [];
