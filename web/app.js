@@ -12410,6 +12410,214 @@ async function nativeMediaPost(route,body,signal){
     return plan.aiNote;
   }
   // Phase 3.0D1: deterministic local recommendations, no remote writes.
+  /* GENERATED AI MOVE TRANSACTION START */
+  const aiMoveTransaction=(()=>{
+    // Internal single-file transaction foundation. No OAuth or HTTP implementation.
+    // A future live adapter must verify both grants and exact typed cells/parents.
+    // Never resume an uncertain mutation automatically.
+    const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{10,100}$/.test(x);
+    const text=(x,n)=>typeof x==='string'&&x.length>0&&x.length<=n&&x.trim()===x&&!/[\u0000-\u001f\u007f]/.test(x)&&!x.startsWith('=');
+    const version=x=>typeof x==='string'&&/^\d{1,30}$/.test(x);
+    const phases=['drive-submitting','drive-verified','sheet-submitting','synced'];
+    function validatePlan(p,ctx){
+     if(!p||p.schema!==1||p.kind!=='read-only-preview'||!id(ctx?.account)||!id(ctx?.sheetId)||p.account!==ctx.account||p.sheetId!==ctx.sheetId||
+     !id(p.fileId)||!id(p.source?.id)||!id(p.destination?.id)||p.source.id===p.destination.id||
+     !text(p.source.path,1000)||!text(p.destination.path,1000)||p.source.path===p.destination.path||
+     p.source.path.split('/')[0]!==p.destination.path.split('/')[0]||
+     !text(p.name,300)||typeof p.mime!=='string'||! /^(image|video)\//.test(p.mime)||!Number.isSafeInteger(p.size)||p.size<=0||
+     !version(p.version)||typeof p.checksum!=='string'||! /^[a-f0-9]{32}$/i.test(p.checksum)||
+     !Number.isSafeInteger(p.row)||p.row<2||p.row>5000||!Number.isSafeInteger(p.manifestTabId)||p.manifestTabId<0||
+     p.before?.B!==p.source.path||p.after?.B!==p.destination.path||!text(p.before?.L,500)||!text(p.after?.L,500)||
+     !Number.isSafeInteger(p.categoryEvidenceRows)||p.categoryEvidenceRows<1)throw Error('Invalid move transaction plan.');
+     // Only whitelisted data enters storage; no tokens, images or AI text.
+     return {schema:1,kind:p.kind,account:p.account,sheetId:p.sheetId,manifestTabId:p.manifestTabId,
+      fileId:p.fileId,name:p.name,mime:p.mime,size:p.size,version:p.version,checksum:p.checksum.toLowerCase(),
+      source:{id:p.source.id,path:p.source.path},destination:{id:p.destination.id,path:p.destination.path},row:p.row,
+      before:{B:p.before.B,L:p.before.L},after:{B:p.after.B,L:p.after.L},categoryEvidenceRows:p.categoryEvidenceRows};
+    }
+    function observe(p,live,row){
+     const conflict={drive:'conflict',sheet:'conflict',status:'conflict'};
+     if(!live||live.id!==p.fileId||live.name!==p.name||live.mimeType!==p.mime||String(live.size)!==String(p.size)||
+      live.trashed!==false||live.ownedByMe!==true||live.shared!==false||live.driveId||
+      typeof live.md5Checksum!=='string'||live.md5Checksum.toLowerCase()!==p.checksum||!version(live.version)||
+      !Array.isArray(live.parents)||live.parents.length!==1)return conflict;
+     const drive=live.parents[0]===p.source.id&&live.version===p.version?'before':
+      live.parents[0]===p.destination.id&&BigInt(live.version)>BigInt(p.version)?'after':'conflict';
+     if(!row||row.tabId!==p.manifestTabId||row.row!==p.row||row.fileId!==p.fileId||row.literal!==true)return {...conflict,drive};
+     const sheet=row.B===p.before.B&&row.L===p.before.L?'before':row.B===p.after.B&&row.L===p.after.L?'after':'conflict';
+     const status=drive==='before'&&sheet==='before'?'observed-before':drive==='after'&&sheet==='before'?'drive-only':
+      drive==='after'&&sheet==='after'?'observed-after':'conflict';
+     return {drive,sheet,status,version:live.version};
+    }
+    function journalParse(raw,ctx){
+     if(raw===null)return null;
+     if(typeof raw!=='string'||raw.length>12000)throw Error('Invalid move journal; preserve original.');
+     let j;try{j=JSON.parse(raw)}catch{throw Error('Unreadable move journal; preserve original.');}
+     if(!j||j.schema!==1||!phases.includes(j.phase)||!Number.isSafeInteger(j.at)||j.at<=0)throw Error('Invalid move journal.');
+     const plan=validatePlan(j.plan,ctx);
+     if(j.phase==='drive-submitting'?j.driveVersion!==null:!version(j.driveVersion)||BigInt(j.driveVersion)<=BigInt(plan.version))throw Error('Invalid journal version.');
+     return {schema:1,phase:j.phase,at:j.at,plan,driveVersion:j.driveVersion};
+    }
+    function journalText(j,ctx){const raw=JSON.stringify(j);return JSON.stringify(journalParse(raw,ctx));}
+    // Adapter contract: guard() checks active account/selection; revalidate() performs
+    // the complete current move preview plus both temporary grants and permissions;
+    // read() independently reads Drive and typed Sheet row; save() atomically persists
+    // with expected previous raw value. The caller must hold a cross-window lock.
+    // move() is parent-only; sync() is B/L-only; neither adapter may retry.
+    async function execute(plan,ctx,adapter){
+     const p=validatePlan(plan,ctx),a=adapter;
+     const guard=()=>a.guard();
+     guard();const initial=await a.load();guard();
+     if(journalParse(initial,ctx)!==null)throw Error('Existing move journal must be resolved first.');
+     if(!await a.confirm(p))return {status:'cancelled'};
+     guard();const fresh=validatePlan(await a.revalidate(p),ctx);guard();
+     if(JSON.stringify(fresh)!==JSON.stringify(p))throw Error('Move preview changed.');
+     const read=async()=>{guard();const {file,row}=await a.read(p);guard();return observe(p,file,row);};
+     if((await read()).status!=='observed-before')throw Error('Original Drive or Sheet state changed.');
+     let previous=initial,at=a.now();
+     async function persist(phase,driveVersion){
+      guard();const raw=journalText({schema:1,phase,at,plan:p,driveVersion},ctx);
+      await a.save(raw,previous);previous=raw;guard();
+     }
+     // If a request or persistence fails, the last saved phase remains pending.
+     await persist('drive-submitting',null);
+     await a.move(p);guard();
+     const moved=await read();
+     if(moved.status!=='drive-only')throw Error('Drive submission uncertain; inspect journal, no retry.');
+     await persist('drive-verified',moved.version);
+     const beforeSync=await read();
+     if(beforeSync.status!=='drive-only'||beforeSync.version!==moved.version)throw Error('Drive or Sheet changed before synchronization.');
+     await persist('sheet-submitting',moved.version);
+     await a.sync(p);guard();
+     const after=await read();
+     if(after.status!=='observed-after'||after.version!==moved.version)throw Error('Synchronization uncertain; inspect journal, no retry.');
+     await persist('synced',moved.version);
+     return {status:'synced',version:moved.version};
+    }
+    
+    // Exact request descriptors; adapters must use separate account-verified grants.
+    const DRIVE_FIELDS='id,name,mimeType,size,parents,trashed,ownedByMe,shared,driveId,version,md5Checksum';
+    function requestPlan(p,ctx){
+     p=validatePlan(p,ctx);
+     const drive='https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(p.fileId);
+     const sheet='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(p.sheetId);
+     const readFile=drive+'?'+new URLSearchParams({fields:DRIVE_FIELDS,supportsAllDrives:'true'});
+     const readRow=sheet+'?'+new URLSearchParams({includeGridData:'true',ranges:"'Manifest'!A"+p.row+':L'+p.row,fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'});
+     const move=drive+'?'+new URLSearchParams({addParents:p.destination.id,removeParents:p.source.id,fields:DRIVE_FIELDS,supportsAllDrives:'true'});
+     const requests=[[1,p.after.B],[11,p.after.L]].map(([col,value])=>({updateCells:{range:{sheetId:p.manifestTabId,startRowIndex:p.row-1,endRowIndex:p.row,startColumnIndex:col,endColumnIndex:col+1},rows:[{values:[{userEnteredValue:{stringValue:value}}]}],fields:'userEnteredValue'}}));
+     return {readFile,readRow,move:{url:move,method:'PATCH',payload:{}},sync:{url:sheet+':batchUpdate',method:'POST',payload:{requests}}};
+    }
+    function typedRow(p,data){
+     const match=(data?.sheets||[]).filter(s=>s.properties?.title==='Manifest'&&s.properties?.sheetId===p.manifestTabId);
+     if(match.length!==1)throw Error('Manifest tab identity changed.');
+     const grids=(match[0].data||[]).filter(g=>g.startRow===p.row-1&&(g.startColumn||0)===0);
+     if(grids.length!==1||grids[0].rowData?.length!==1)throw Error('Manifest row unavailable.');
+     const values=grids[0].rowData[0].values;
+     if(!Array.isArray(values)||values.length!==12)throw Error('Manifest typed row incomplete.');
+     const string=i=>{const v=values[i]?.userEnteredValue;return v&&Object.keys(v).length===1&&typeof v.stringValue==='string'?v.stringValue:null;};
+     const fileId=string(3),B=string(1),L=string(11);
+     const size=values[6]?.userEnteredValue?.numberValue;
+     return {tabId:p.manifestTabId,row:p.row,fileId,B,L,literal:fileId!==null&&B!==null&&L!==null&&string(0)===p.source.path.split('/')[0]&&string(5)===p.mime&&size===p.size};
+    }
+    function storageKey(ctx){
+     if(!id(ctx?.account)||!id(ctx?.sheetId))throw Error('Verified move workspace required.');
+     return 'jack-vault-ai-move-journal-v1-'+ctx.account+'-'+ctx.sheetId;
+    }
+    function storageAdapter(storage,ctx,guard){
+     const key=storageKey(ctx);
+     return {load(){guard();const raw=storage.getItem(key);journalParse(raw,ctx);return raw;},
+     save(next,previous){guard();const parsed=journalParse(next,ctx);if(!parsed||journalText(parsed,ctx)!==next)throw Error('Invalid journal payload.');
+     if(storage.getItem(key)!==previous)throw Error('Move journal changed in another window.');
+     storage.setItem(key,next);if(storage.getItem(key)!==next)throw Error('Move journal persistence failed.');
+     }};
+    }
+    // Check exact write permission identities before an operation; no tokens stored.
+    async function verifyGrants(ctx,readDrive,readSheet,guard){
+     if(!id(ctx?.account)||!id(ctx?.sheetId))throw Error('Verified move workspace required.');
+     const url='https://www.googleapis.com/drive/v3/about?fields=user(permissionId)';
+     for(const read of [readDrive,readSheet]){guard();const data=await read(url);guard();if(data?.user?.permissionId!==ctx.account)throw Error('Temporary Google grant belongs to another account.');}
+    }
+    async function readObservation(plan,ctx,readDrive,readSheet,guard){
+     const p=validatePlan(plan,ctx),q=requestPlan(p,ctx);
+     guard();const file=await readDrive(q.readFile);guard();const row=typedRow(p,await readSheet(q.readRow));guard();
+     return {file,row};
+    }
+    function recoveryObservation(j,ctx,file,row){
+     const p=validatePlan(j.plan,ctx),o=observe(p,file,row);
+     if(j.driveVersion!==null&&o.drive==='after'&&o.version!==j.driveVersion)return {...o,status:'conflict'};
+     return o;
+    }
+    
+    
+    // Positive opt-in in the inventory. Existing read-only rules never imply approval.
+    const POLICY_LABEL='Approved file organization';
+    const POLICY_TEXT='Original Drive files may be renamed or moved only after explicit owner approval, live verification and journaled inventory synchronization. No deletion or content alteration.';
+    function policyAllowed(data){
+     const tabs=(data?.sheets||[]).filter(s=>s.properties?.title==='Rules');
+     if(tabs.length!==1)return false;
+     const hits=(tabs[0].data||[]).filter(g=>g.startRow===1&&(g.startColumn||0)===0);
+     if(hits.length!==1||hits[0].rowData?.length!==1)return false;
+     const v=hits[0].rowData[0].values||[];
+     const literal=i=>v[i]?.userEnteredValue?.stringValue;
+     return v.length===2&&literal(0)===POLICY_LABEL&&literal(1)===POLICY_TEXT;
+    }
+    function protectedTarget(data,p){
+     const matches=(data?.sheets||[]).filter(s=>s.properties?.title==='Manifest'&&s.properties?.sheetId===p.manifestTabId);
+     if(matches.length!==1)throw Error('Manifest protection metadata unavailable.');
+     // Any named-range protection is conservatively blocked. Do not infer exemptions.
+     const protections=matches[0].protectedRanges;
+     if(protections!==undefined&&!Array.isArray(protections))throw Error('Invalid protection metadata.');
+     for(const x of protections||[]){
+      const g=x.range;if(!g||x.namedRangeId||g.sheetId!==p.manifestTabId)throw Error('Manifest protection is ambiguous.');
+      const contains=(n,lo,hi)=>(lo===undefined||n>=lo)&&(hi===undefined||n<hi);
+      if(contains(p.row-1,g.startRowIndex,g.endRowIndex)&&[1,11].some(c=>contains(c,g.startColumnIndex,g.endColumnIndex)))throw Error('Manifest target is protected; no move permitted.');
+     }
+    }
+    async function verifyPolicyAndProtection(p,ctx,readSheet,guard){
+     p=validatePlan(p,ctx);const base='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(p.sheetId);
+     guard();const policy=await readSheet(base+'?'+new URLSearchParams({ranges:"'Rules'!A2:B2",includeGridData:'true',fields:'sheets(properties(title),data(startRow,startColumn,rowData(values(userEnteredValue))))'}));guard();
+     if(!policyAllowed(policy))throw Error('Inventory Rules A2:B2 has not opted into approved file organization.');
+     const protection=await readSheet(base+'?'+new URLSearchParams({fields:'sheets(properties(sheetId,title),protectedRanges(range,namedRangeId))'}));guard();
+     protectedTarget(protection,p);
+    }
+    // The transport is injected and must not retry mutation calls. All URLs and bodies
+    // are constructed here from a validated plan; no arbitrary write endpoint.
+    function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate}){
+     const p=validatePlan(plan,ctx),q=requestPlan(p,ctx),journal=storageAdapter(storage,ctx,guard);
+     const read=()=>readObservation(p,ctx,readDrive,readSheet,guard);
+     return {...journal,guard,confirm,now,read,
+      async revalidate(){
+       await verifyGrants(ctx,readDrive,readSheet,guard);
+       await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+       const fresh=await revalidate();guard();return fresh;
+      },
+      async move(){
+       await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+       const {file,row}=await read();if(observe(p,file,row).status!=='observed-before')throw Error('Live move baseline changed.');
+       guard();await writeDrive(q.move);guard();
+      },
+      async sync(){
+       await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+       const raw=journal.load(),j=journalParse(raw,ctx),{file,row}=await read();
+       const seen=observe(p,file,row);
+       if(j?.phase!=='sheet-submitting'||JSON.stringify(j.plan)!==JSON.stringify(p)||seen.status!=='drive-only'||seen.version!==j.driveVersion)throw Error('Live synchronization baseline changed.');
+       guard();await writeSheet(q.sync);guard();
+      }
+     };
+    }
+    return {validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter};
+  })();
+  /* GENERATED AI MOVE TRANSACTION END */
+  // Dedicated non-retrying move transport. Only descriptor builders supply mutation URLs.
+  async function aiMoveTransport(url,token,{method='GET',payload}={}){
+    const u=new URL(url),drive=u.origin==='https://www.googleapis.com'&&u.pathname.startsWith('/drive/v3/'),sheet=u.origin==='https://sheets.googleapis.com'&&u.pathname.startsWith('/v4/spreadsheets/');
+    if(!token||u.username||u.password||u.hash||(!drive&&!sheet)||!['GET','PATCH','POST'].includes(method)||
+      (method==='PATCH'&&(!drive||!/^\/drive\/v3\/files\/[A-Za-z0-9_-]{10,100}$/.test(u.pathname)||!u.searchParams.has('addParents')||!u.searchParams.has('removeParents')||!payload||Object.keys(payload).length))||
+      (method==='POST'&&(!sheet||!/^\/v4\/spreadsheets\/[A-Za-z0-9_-]{10,100}:batchUpdate$/.test(u.pathname)||!Array.isArray(payload?.requests)||payload.requests.length!==2)))throw Error('Unsupported move request.');
+    const res=await fetch(url,{method,mode:'cors',credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',redirect:'error',headers:{Authorization:'Bearer '+token,...(method==='GET'?{}:{'Content-Type':'application/json'})},...(method==='GET'?{}:{body:JSON.stringify(payload)})});
+    if(!res.ok)throw Error('Google returned HTTP '+res.status+'. Inspect recovery record; no automatic retry.');
+    return res.json();
+  }
   // Classify owner-attested metadata only. Send relative labels, never Drive IDs or images.
   function aiDestinationInput(p,e,item,taxonomy){
     if(!e||e.id!==p.id||aiApprovalStatus(p,item,e)!=='attested')throw Error('Save current individual owner review first.');
@@ -13126,11 +13334,21 @@ async function nativeMediaPost(route,body,signal){
     destinationPanel.innerHTML='<h3>Suggested folder</h3><p class="field-help">Optional paid Gemini request using owner-reviewed description/tags and existing same-root relative folder labels. No image upload. No file move.</p><div class="dialog-actions"><button class="btn outline" type="button" data-ar="suggestFolder">Suggest folder (paid)</button></div><p data-ar="folderSuggestion" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>';
     const moveControls=document.createElement('div');
     moveControls.innerHTML='<label class="field-label">Destination (optional)<select class="field" data-ar="moveDestination"></select></label><button class="btn outline" type="button" data-ar="movePreview">Preview folder move (read-only)</button><pre data-ar="movePreviewText" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    const moveExecution=document.createElement('div');
+    moveExecution.innerHTML='<button class="btn primary" type="button" data-ar="moveApply">Move one file and sync inventory</button><details><summary>Move recovery</summary><p class="field-help">One pilot transaction at a time. A saved journal blocks another move, even after completion, until recovery/archive support is available. No automatic retry or undo.</p><button class="btn outline" type="button" data-ar="moveObserve">Check saved move record</button><pre data-ar="moveReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>';
+    moveControls.append(moveExecution);
     destinationPanel.append(moveControls);
     el('category').closest('label').after(destinationPanel);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
-    function clearMovePreview(){el('movePreviewText').textContent='';}
+    let movePrepared=null;
+    function clearMovePreview(){movePrepared=null;el('movePreviewText').textContent='';}
+    function moveJournal(){
+      check();return aiMoveTransaction.journalParse(localStorage.getItem(aiMoveTransaction.storageKey(ctx)),ctx);
+    }
+    function showMoveJournal(){
+      try{const j=moveJournal();el('moveReceipt').textContent=j?j.phase+' · '+j.plan.name+'\n'+j.plan.source.path+' → '+j.plan.destination.path+'\nCheck live state before any further action.':'No saved move record.';}catch(e){el('moveReceipt').textContent=e.message;}
+    }
     function resetMoveChoices(p=null){
       clearMovePreview();el('moveDestination').replaceChildren(new Option('Keep current folder',''));
       if(!p||!state.lastDiscoveryAt||state.discoveryError)return;
@@ -13158,6 +13376,9 @@ async function nativeMediaPost(route,body,signal){
       el('suggestFolder').disabled=busy||!opened||!ctx;
       el('moveDestination').disabled=busy||!opened||!ctx;
       el('movePreview').disabled=busy||!opened||!ctx||!el('moveDestination').value;
+      let journalClear=false;try{journalClear=!!ctx&&!moveJournal();}catch{}
+      el('moveApply').disabled=busy||!movePrepared||!journalClear;
+      el('moveObserve').disabled=busy||!ctx;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13182,7 +13403,7 @@ async function nativeMediaPost(route,body,signal){
     }
     function statusFor(p,ev){return aiApprovalStatus(p,state.images.find(i=>i.id===p.id),ev.find(x=>x.id===p.id));}
     function refresh(preferred=''){
-      check();verifiedBatch=null;el('diff').textContent='';el('folderSuggestion').textContent='';resetMoveChoices();clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
+      check();verifiedBatch=null;el('diff').textContent='';el('folderSuggestion').textContent='';resetMoveChoices();showMoveJournal();clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
       for(const n of ['useName','useDesc','useTags'])el(n).checked=false;
       el('list').replaceChildren();const all=aiReviewRead(ctx),ev=evidence(),query=el('search').value.trim().toLowerCase(),filter=el('filter').value;
       for(const p of all){
@@ -13222,6 +13443,54 @@ async function nativeMediaPost(route,body,signal){
       try{
         await locked(async()=>{
           check();
+          if(action==='moveObserve'){
+            const j=moveJournal();if(!j){showMoveJournal();return;}
+            const verify=()=>{check();if(t!==ticket||JSON.stringify(moveJournal())!==JSON.stringify(j))throw Error('Move journal changed. Check again.');};
+            const {file,row}=await aiMoveTransaction.readObservation(j.plan,ctx,url=>googleGet(url),url=>googleGet(url),verify);
+            const seen=aiMoveTransaction.recoveryObservation(j,ctx,file,row);verify();
+            el('moveReceipt').textContent=j.phase+' · '+j.plan.name+'\nObserved live state: '+seen.status+'\nDrive: '+seen.drive+' · Manifest: '+seen.sheet+'\nThis does not establish who made the changes. No changes made; journal retained.';
+            return;
+          }
+          if(action==='moveApply'){
+            const prepared=movePrepared;if(!prepared||moveJournal())throw Error('Preview one file and resolve any existing move record first.');
+            const {plan,p,e,taxonomy,source,dest,item,stamp}=prepared,workspace={...ctx};
+            const guard=()=>{
+              check();if(t!==ticket||movePrepared!==prepared||!same(p)||JSON.stringify(edited(p))!==JSON.stringify(p)||el('moveDestination').value!==dest.id||!state.lastDiscoveryAt||state.discoveryError)throw Error('Move selection changed.');
+              const currentTax=sortTaxonomy(state.folderSources,state.libraryRoots),ev=evidence().find(x=>x.id===p.id),fresh=state.images.find(x=>x.id===p.id);
+              if(JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,currentTax,ev,fresh])!==stamp)throw Error('Review or folder evidence changed.');
+            };
+            guard();
+            if(state.renameBusy||state.smartBusy||state.sheetWriteBusy||state.catalogBusy)throw Error('Finish other active catalog or rename operations first.');
+            // Check policy and protection with the current read token before asking for write grants.
+            await aiMoveTransaction.verifyPolicyAndProtection(plan,workspace,url=>googleGet(url),guard);
+            if(!confirm('Authorize separate temporary Google Drive metadata and Sheets edit permissions for ONE selected file? Google grants broader account permissions; this app uses only the verified file parent and two Manifest cells. Tokens are not saved.'))return;
+            state.renameBusy=true;state.sheetWriteBusy=true;state.smartBusy=true;
+            let driveToken='',sheetToken='';
+            try{
+              driveToken=await driveRenameAuthorize('smartRenameDesktop');guard();
+              sheetToken=await sheetWriteAuthorize('smartSheetDesktop');guard();
+              const readDrive=url=>aiMoveTransport(url,driveToken),readSheet=url=>aiMoveTransport(url,sheetToken);
+              const adapter=aiMoveTransaction.liveAdapter(plan,workspace,{
+                storage:localStorage,guard,now:()=>Date.now(),
+                confirm:()=>confirm('FINAL APPROVAL: Move only "'+plan.name+'" from '+plan.source.path+' to '+plan.destination.path+' and update Manifest B'+plan.row+' and L'+plan.row+'? No rename, deletion, or content changes. Stop on uncertainty.'),
+                readDrive,readSheet,writeDrive:q=>aiMoveTransport(q.url,driveToken,q),writeSheet:q=>aiMoveTransport(q.url,sheetToken,q),
+                revalidate:async()=>{
+                  await liveCheck(p,t);guard();
+                  const observed=await sortMoveReadOnly(item,source,dest,taxonomy,workspace.sheetId,guard,url=>url.startsWith('https://sheets.googleapis.com/')?readSheet(url):readDrive(url));
+                  if(!observed.file.capabilityHints)throw Error('Move capabilities were not confirmed with the temporary grant.');
+                  const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,observed.sheet.category,guard,readSheet);
+                  await liveCheck(p,t);guard();
+                  return aiMovePreviewPlan(workspace,p,item,source,dest,observed,catalog);
+                }
+              });
+              const outcome=await aiMoveTransaction.execute(plan,workspace,adapter);
+              if(outcome.status==='synced'){
+                clearMovePreview();el('movePreviewText').textContent='Drive move and Manifest cells verified. Refresh Drive/catalog before further review. Saved journal retained.';
+                showMoveJournal();
+              }else el('movePreviewText').textContent='Cancelled. No changes submitted.';
+            }finally{driveToken='';sheetToken='';state.renameBusy=false;state.sheetWriteBusy=false;state.smartBusy=false;}
+            return;
+          }
           if(action==='movePreview'){
             clearMovePreview();
             const p=current(),e=evidence().find(x=>x.id===p.id),item=state.images.find(x=>x.id===p.id);
@@ -13241,7 +13510,8 @@ async function nativeMediaPost(route,body,signal){
             const catalog=await aiMoveCatalogRead(ctx.sheetId,item,source,dest,observed.sheet.category,guard,url=>googleGet(url));
             await liveCheck(p,t);guard();
             const plan=aiMovePreviewPlan(ctx,p,item,source,dest,observed,catalog);
-            el('movePreviewText').textContent='Read-only preview — not authorization\n'+plan.name+'\nDrive: '+plan.source.path+' → '+plan.destination.path+'\nManifest B'+plan.row+': '+plan.before.B+' → '+plan.after.B+'\nManifest L'+plan.row+': '+plan.before.L+' → '+plan.after.L+'\nDestination category: '+plan.categoryEvidenceRows+' consistent indexed rows.\nSearch Index location is derived from Manifest. Read-token capability hints: '+(plan.capabilityHints?'available':'not confirmed')+'.\nActual move disabled until verified write and recovery workflow is implemented.';
+            movePrepared={plan,p,e,taxonomy,source,dest,item,stamp:initial};
+            el('movePreviewText').textContent='Read-only preview — not authorization\n'+plan.name+'\nDrive: '+plan.source.path+' → '+plan.destination.path+'\nManifest B'+plan.row+': '+plan.before.B+' → '+plan.after.B+'\nManifest L'+plan.row+': '+plan.before.L+' → '+plan.after.L+'\nDestination category: '+plan.categoryEvidenceRows+' consistent indexed rows.\nSearch Index location is derived from Manifest. Read-token capability hints: '+(plan.capabilityHints?'available':'not confirmed')+'.\nActual move disabled unless inventory policy permits it, both temporary grants verify, and the final approval is confirmed.';
             return;
           }
           if(action==='suggestFolder'){
@@ -13393,11 +13663,11 @@ async function nativeMediaPost(route,body,signal){
             refresh(p.id);el('status').textContent='Individual owner review saved locally. Add this item to a batch preview.';return;
           }
         });
-      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';}
+      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';if((action==='moveApply'||action==='moveObserve')&&t===ticket){clearMovePreview();el('movePreviewText').textContent='Move operation stopped: '+e.message+' Check saved move record; never retry blindly.';showMoveJournal();}}
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';el('moveReceipt').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -13410,7 +13680,7 @@ async function nativeMediaPost(route,body,signal){
     el('attest').addEventListener('change',controls);
     el('moveDestination').addEventListener('change',()=>{clearMovePreview();controls();});
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview','moveApply','moveObserve'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
