@@ -1,0 +1,33 @@
+name: Publish v3.0.8 bulk AI filename sync
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v308-ai-bulk-rename.yml'
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'zackadoorie-cpu/jacks-image-vault' &&
+      startsWith(github.event.head_commit.message, 'release: v3.0.8 AI')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify merged PR, successful CI, and exact approved source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view v3.0.8 --repo "$REPO" >/dev/null 2>&1; then exit 0; fi
+          if gh api "repos/$REPO/git/ref/tags/v3.0.8" >/dev/null 2>&1; then exit 1; fi
+          gh pr view 144 --repo "$REPO" --json state,mergedAt --jq 'select(.state == "MERGED" and .mergedAt != null) | .mergedAt' | grep -q .
+          test "$(gh api "repos/$REPO/actions/runs/46152443297" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/46152443297" --jq .head_sha)" = c2d0da0a6ecba3dd94e1885f63c7dad6b0c4151a
+          test "$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = b53f6e4fcbe4200c6d92e07d6896435333fa95de
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$REPO" --ref main -f version=3.0.8
