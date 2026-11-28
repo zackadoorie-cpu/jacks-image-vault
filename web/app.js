@@ -12582,7 +12582,7 @@ async function nativeMediaPost(route,body,signal){
     }
     // The transport is injected and must not retry mutation calls. All URLs and bodies
     // are constructed here from a validated plan; no arbitrary write endpoint.
-    function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate}){
+    function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,writeDrive,writeSheet,revalidate,revalidateSync}){
      const p=validatePlan(plan,ctx),q=requestPlan(p,ctx),journal=storageAdapter(storage,ctx,guard);
      const read=()=>readObservation(p,ctx,readDrive,readSheet,guard);
      return {...journal,guard,confirm,now,read,
@@ -12593,11 +12593,13 @@ async function nativeMediaPost(route,body,signal){
       },
       async move(){
        await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+       if(JSON.stringify(validatePlan(await revalidate(),ctx))!==JSON.stringify(p))throw Error('Move preview changed before parent update.');guard();
        const {file,row}=await read();if(observe(p,file,row).status!=='observed-before')throw Error('Live move baseline changed.');
        guard();await writeDrive(q.move);guard();
       },
       async sync(){
        await verifyPolicyAndProtection(p,ctx,readSheet,guard);
+       await revalidateSync();guard();
        const raw=journal.load(),j=journalParse(raw,ctx),{file,row}=await read();
        const seen=observe(p,file,row);
        if(j?.phase!=='sheet-submitting'||JSON.stringify(j.plan)!==JSON.stringify(p)||seen.status!=='drive-only'||seen.version!==j.driveVersion)throw Error('Live synchronization baseline changed.');
@@ -13481,6 +13483,15 @@ async function nativeMediaPost(route,body,signal){
                   const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,observed.sheet.category,guard,readSheet);
                   await liveCheck(p,t);guard();
                   return aiMovePreviewPlan(workspace,p,item,source,dest,observed,catalog);
+                },
+                revalidateSync:async()=>{
+                  const catalog=await aiMoveCatalogRead(workspace.sheetId,item,source,dest,plan.before.L,guard,readSheet);
+                  if(catalog.manifestTabId!==plan.manifestTabId||catalog.category!==plan.after.L||catalog.evidenceRows!==plan.categoryEvidenceRows)throw Error('Destination inventory category changed.');
+                  const chain=sortMoveFolderChain(dest,taxonomy),live=[];
+                  for(const folder of chain){
+                    guard();live.push(await readDrive('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(folder.id)+'?'+new URLSearchParams({fields:'id,name,mimeType,parents,trashed,ownedByMe,shared,driveId,capabilities(canAddChildren)',supportsAllDrives:'true'})));guard();
+                  }
+                  sortMoveFolderCheck(chain,live);
                 }
               });
               const outcome=await aiMoveTransaction.execute(plan,workspace,adapter);
