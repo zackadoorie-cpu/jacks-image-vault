@@ -12682,6 +12682,8 @@ async function nativeMediaPost(route,body,signal){
     const a=formulas[0]?.formulaValue,b=formulas[1]?.formulaValue;
     const match=(v,col)=>typeof v==='string'&&new RegExp('^=ARRAYFORMULA\\(IF\\(Manifest!D2:D(\\d+)="","",Manifest!'+col+'2:'+col+'\\1\\)\\)$','i').test(v.replace(/\s/g,''));
     if(!match(a,'A')||!match(b,'B'))throw Error('Search Index location formulas differ; no write mapping inferred.');
+    const endA=Number(/Manifest!D2:D(\d+)/i.exec(a.replace(/\s/g,''))?.[1]),endB=Number(/Manifest!D2:D(\d+)/i.exec(b.replace(/\s/g,''))?.[1]);
+    if(endA!==endB||endA<item.manifestRow)throw Error('Search Index location formula does not cover this row.');
     return {manifestRow:item.manifestRow,category:str(row[11]),indexDerived:true};
   }
   async function sortMoveReadOnly(item,source,dest,taxonomy,sheetId,check,read){
@@ -13032,6 +13034,83 @@ async function nativeMediaPost(route,body,signal){
     controls();
   }
 
+  // No write path: preview exact location changes using current typed inventory evidence.
+  function aiMoveChoices(p,taxonomy){
+    const sources=taxonomy.filter(f=>f.path===p.folder);
+    if(sources.length!==1)throw Error('Current folder is not uniquely mapped.');
+    const source=sources[0],candidates=taxonomy.filter(f=>f.rootId===source.rootId&&f.id!==source.id);
+    return {source,candidates};
+  }
+  function aiMoveCatalogBounds(data){
+    const result={};
+    for(const [title,max,min] of [['Manifest',5000,12],['Folders',1000,3]]){
+      const matches=(data?.sheets||[]).filter(s=>s.properties?.title===title);
+      const prop=matches[0]?.properties,g=prop?.gridProperties;
+      if(matches.length!==1||!Number.isSafeInteger(prop.sheetId)||!Number.isSafeInteger(g?.rowCount)||g.rowCount<2||g.rowCount>max||!Number.isSafeInteger(g.columnCount)||g.columnCount<min)throw Error(title+' grid is missing or exceeds the bounded move-preview audit.');
+      result[title]={id:prop.sheetId,rows:g.rowCount};
+    }
+    return result;
+  }
+  function aiMoveCatalogCheck(data,bounds,item,source,dest,oldCategory){
+    const str=v=>typeof v?.userEnteredValue?.stringValue==='string'?v.userEnteredValue.stringValue:null;
+    const empty=v=>!v?.userEnteredValue||Object.keys(v.userEnteredValue).length===0;
+    const literal=v=>empty(v)||str(v)!==null;
+    function grid(title,col,width){
+      const matches=(data?.sheets||[]).filter(s=>s.properties?.title===title&&s.properties?.sheetId===bounds[title].id);
+      if(matches.length!==1)throw Error('Inventory tab identity changed.');
+      const hits=(matches[0].data||[]).filter(g=>g.startRow===1&&(g.startColumn||0)===col);
+      if(hits.length!==1||!Array.isArray(hits[0].rowData)||hits[0].rowData.length>bounds[title].rows-1)throw Error('Missing or oversized typed inventory range.');
+      const rows=hits[0].rowData;
+      return n=>{
+        const values=rows[n-2]?.values||[];
+        if(values.length>width)throw Error('Unexpected inventory range width.');
+        return values;
+      };
+    }
+    const folderRow=grid('Folders',0,3),manifestRow=grid('Manifest',0,4),categoryRow=grid('Manifest',11,1);
+    for(const folder of [source,dest]){
+      let found=0;
+      for(let n=2;n<=bounds.Folders.rows;n++){
+        const [a,b,c]=folderRow(n);
+        if(![a,b,c].every(literal))throw Error('Folders contains nonliteral mapping cells.');
+        if(str(b)===folder.path||str(c)===folder.id){
+          if(str(a)!==folder.rootPath||str(b)!==folder.path||str(c)!==folder.id)throw Error('Folder path/ID mapping conflicts in Folders.');
+          found++;
+        }
+      }
+      if(found!==1)throw Error('Source or destination is not uniquely indexed in Folders.');
+    }
+    const ids=new Set(),categories=new Set();let sourceCount=0,destCount=0;
+    for(let n=2;n<=bounds.Manifest.rows;n++){
+      const [a,b,,d]=manifestRow(n),[l]=categoryRow(n);
+      if(![a,b,d].every(literal))throw Error('Manifest contains nonliteral location or ID cells.');
+      if(str(d)===item.id){
+        if(n!==item.manifestRow||str(a)!==source.rootPath||str(b)!==source.path||str(l)!==oldCategory)throw Error('Manifest identity or category changed.');
+        sourceCount++;
+      }
+      if(str(b)!==dest.path)continue;
+      if(str(a)!==dest.rootPath||!sortID(str(d))||ids.has(str(d))||empty(l)||str(l)===null||!str(l).trim()||str(l).length>500||str(l).startsWith('=')||/[\u0000-\u001f\u007f]/.test(str(l)))throw Error('Destination catalog row is ambiguous or lacks a literal category.');
+      ids.add(str(d));categories.add(str(l));destCount++;
+    }
+    if(sourceCount!==1)throw Error('Manifest source file ID is not unique.');
+    if(typeof oldCategory!=='string'||!oldCategory.trim()||oldCategory.length>500||oldCategory.startsWith('=')||/[\u0000-\u001f\u007f]/.test(oldCategory))throw Error('Source category is not a safe literal.');
+    if(!destCount||categories.size!==1)throw Error('Destination category cannot be inferred unambiguously from existing Manifest rows.');
+    return {category:[...categories][0],evidenceRows:destCount,manifestTabId:bounds.Manifest.id};
+  }
+  async function aiMoveCatalogRead(sheetId,item,source,dest,oldCategory,guard,read){
+    const base='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(sheetId);
+    guard();const meta=await read(base+'?fields=sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))');guard();
+    const bounds=aiMoveCatalogBounds(meta);
+    const p=new URLSearchParams({includeGridData:'true',fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue)))'});
+    for(const range of ["'Folders'!A2:C"+bounds.Folders.rows,"'Manifest'!A2:D"+bounds.Manifest.rows,"'Manifest'!L2:L"+bounds.Manifest.rows])p.append('ranges',range);
+    const data=await read(base+'?'+p);guard();
+    return aiMoveCatalogCheck(data,bounds,item,source,dest,oldCategory);
+  }
+  function aiMovePreviewPlan(ctx,p,item,source,dest,observed,catalog){
+    if(!sortID(ctx?.account)||!sortID(ctx?.sheetId)||p.id!==item.id||item.folder!==source.path||source.id===dest.id||source.rootId!==dest.rootId||observed.file.version!==p.version||observed.sheet.manifestRow!==p.row||!observed.sheet.indexDerived||!Number.isSafeInteger(catalog.manifestTabId)||!catalog.evidenceRows)throw Error('Move evidence changed or incomplete.');
+    return {schema:1,kind:'read-only-preview',account:ctx.account,sheetId:ctx.sheetId,manifestTabId:catalog.manifestTabId,fileId:item.id,name:item.name,version:observed.file.version,checksum:observed.file.checksum,source:{id:source.id,path:source.path},destination:{id:dest.id,path:dest.path},row:p.row,
+      before:{B:source.path,L:observed.sheet.category},after:{B:dest.path,L:catalog.category},categoryEvidenceRows:catalog.evidenceRows,capabilityHints:observed.file.capabilityHints};
+  }
   function initAiApprovalWorkspace(){
     const anchor=$('sidebarUpdates');
     if(!anchor||typeof anchor.after!=='function'||!document.body||typeof document.body.append!=='function')return;
@@ -13045,9 +13124,21 @@ async function nativeMediaPost(route,body,signal){
     dlg.append(advancedSort);
     const destinationPanel=document.createElement('section');
     destinationPanel.innerHTML='<h3>Suggested folder</h3><p class="field-help">Optional paid Gemini request using owner-reviewed description/tags and existing same-root relative folder labels. No image upload. No file move.</p><div class="dialog-actions"><button class="btn outline" type="button" data-ar="suggestFolder">Suggest folder (paid)</button></div><p data-ar="folderSuggestion" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>';
+    const moveControls=document.createElement('div');
+    moveControls.innerHTML='<label class="field-label">Destination (optional)<select class="field" data-ar="moveDestination"></select></label><button class="btn outline" type="button" data-ar="movePreview">Preview folder move (read-only)</button><pre data-ar="movePreviewText" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    destinationPanel.append(moveControls);
     el('category').closest('label').after(destinationPanel);
     const editable=['name','desc','tags','category','useName','useDesc','useTags'];
     let ctx=null,epoch=0,ticket=0,busy=false,opened=null,loaded=null,url='',selection=new Set(),verifiedBatch=null,receiptObservation=null;
+    function clearMovePreview(){el('movePreviewText').textContent='';}
+    function resetMoveChoices(p=null){
+      clearMovePreview();el('moveDestination').replaceChildren(new Option('Keep current folder',''));
+      if(!p||!state.lastDiscoveryAt||state.discoveryError)return;
+      try{
+        const {candidates}=aiMoveChoices(p,sortTaxonomy(state.folderSources,state.libraryRoots));
+        for(const f of candidates)el('moveDestination').append(new Option(f.path,f.id));
+      }catch{}
+    }
     const key=()=> 'jack-vault-ai-attestation-v1-'+ctx.account+'-'+ctx.sheetId;
     const check=()=>{const now=aiReviewWorkspace();if(!dlg.open||!ctx||epoch!==state.authEpoch||now.account!==ctx.account||now.sheetId!==ctx.sheetId)throw Error('Workspace changed. Reopen AI Review.');};
     const evidence=()=>{check();return aiApprovalParse(localStorage.getItem(key()),ctx);};
@@ -13065,6 +13156,8 @@ async function nativeMediaPost(route,body,signal){
       el('stageNames').disabled=busy||!verifiedBatch||verifiedBatch.length>AI_RENAME_BATCH_LIMIT||verifiedBatch.some(x=>!x.fields.filename||x.fields.description||x.fields.tags);
       el('advancedSort').disabled=busy||!sortingOpen;
       el('suggestFolder').disabled=busy||!opened||!ctx;
+      el('moveDestination').disabled=busy||!opened||!ctx;
+      el('movePreview').disabled=busy||!opened||!ctx||!el('moveDestination').value;
       el('receipts').disabled=busy||!ctx;
       el('receiptList').disabled=busy||!ctx;
       el('observeReceipt').disabled=busy||!ctx||!el('receiptList').value;
@@ -13089,7 +13182,7 @@ async function nativeMediaPost(route,body,signal){
     }
     function statusFor(p,ev){return aiApprovalStatus(p,state.images.find(i=>i.id===p.id),ev.find(x=>x.id===p.id));}
     function refresh(preferred=''){
-      check();verifiedBatch=null;el('diff').textContent='';el('folderSuggestion').textContent='';clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
+      check();verifiedBatch=null;el('diff').textContent='';el('folderSuggestion').textContent='';resetMoveChoices();clearImage();opened=null;el('source').textContent='';el('before').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('category').value='other';
       for(const n of ['useName','useDesc','useTags'])el(n).checked=false;
       el('list').replaceChildren();const all=aiReviewRead(ctx),ev=evidence(),query=el('search').value.trim().toLowerCase(),filter=el('filter').value;
       for(const p of all){
@@ -13103,7 +13196,7 @@ async function nativeMediaPost(route,body,signal){
       refreshReceipts(el('receiptList').value);controls();
     }
     function showItem(){
-      clearImage();el('folderSuggestion').textContent='';opened=current();const p=opened,ev=evidence().find(x=>x.id===p.id&&x.snapshot===aiApprovalSnapshot(p));
+      clearImage();el('folderSuggestion').textContent='';opened=current();const p=opened,ev=evidence().find(x=>x.id===p.id&&x.snapshot===aiApprovalSnapshot(p));resetMoveChoices(p);
       el('source').textContent=p.original+'\n'+p.folder+'\n'+p.model+' · '+new Date(p.at).toLocaleString()+'\nDrive version '+p.version+' · Manifest row '+p.row;
       el('before').textContent='Existing description: '+(p.note?.description??p.before.description)+'\nExisting tags: '+(p.note?.tags??p.before.tags)+'\nExisting Sheet status: '+p.before.review+(p.note?'\nLocal status: '+p.note.status:'');
       el('name').value=p.filename;el('desc').value=p.description;el('tags').value=p.tags;el('category').value=p.category;
@@ -13129,6 +13222,28 @@ async function nativeMediaPost(route,body,signal){
       try{
         await locked(async()=>{
           check();
+          if(action==='movePreview'){
+            clearMovePreview();
+            const p=current(),e=evidence().find(x=>x.id===p.id),item=state.images.find(x=>x.id===p.id);
+            if(!e||aiApprovalStatus(p,item,e)!=='attested'||JSON.stringify(edited(p))!==JSON.stringify(p))throw Error('Save current individual review evidence before previewing a move.');
+            if(!state.lastDiscoveryAt||state.discoveryError)throw Error('Verify Drive folder discovery first.');
+            const taxonomy=sortTaxonomy(state.folderSources,state.libraryRoots),{source,candidates}=aiMoveChoices(p,taxonomy),dest=candidates.find(x=>x.id===el('moveDestination').value);
+            if(!dest)throw Error('Select an existing same-root destination.');
+            const initial=JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,taxonomy,e,item]);
+            const guard=()=>{
+              check();if(t!==ticket||!same(p)||!state.lastDiscoveryAt||state.discoveryError||el('moveDestination').value!==dest.id||JSON.stringify(edited(p))!==JSON.stringify(p))throw Error('Review context changed.');
+              const now=sortTaxonomy(state.folderSources,state.libraryRoots),ev=evidence().find(x=>x.id===p.id),fresh=state.images.find(x=>x.id===p.id);
+              if(JSON.stringify([state.lastDiscoveryAt,state.lastSyncSuccessAt,now,ev,fresh])!==initial)throw Error('Review or folder evidence changed.');
+            };
+            el('movePreviewText').textContent='Verifying live source, destination, collisions and inventory…';
+            await liveCheck(p,t);guard();
+            const observed=await sortMoveReadOnly(item,source,dest,taxonomy,ctx.sheetId,guard,url=>googleGet(url));
+            const catalog=await aiMoveCatalogRead(ctx.sheetId,item,source,dest,observed.sheet.category,guard,url=>googleGet(url));
+            await liveCheck(p,t);guard();
+            const plan=aiMovePreviewPlan(ctx,p,item,source,dest,observed,catalog);
+            el('movePreviewText').textContent='Read-only preview — not authorization\n'+plan.name+'\nDrive: '+plan.source.path+' → '+plan.destination.path+'\nManifest B'+plan.row+': '+plan.before.B+' → '+plan.after.B+'\nManifest L'+plan.row+': '+plan.before.L+' → '+plan.after.L+'\nDestination category: '+plan.categoryEvidenceRows+' consistent indexed rows.\nSearch Index location is derived from Manifest. Read-token capability hints: '+(plan.capabilityHints?'available':'not confirmed')+'.\nActual move disabled until verified write and recovery workflow is implemented.';
+            return;
+          }
           if(action==='suggestFolder'){
             el('folderSuggestion').textContent='';
             const p=current(),e=evidence().find(x=>x.id===p.id),item=state.images.find(x=>x.id===p.id);
@@ -13147,6 +13262,7 @@ async function nativeMediaPost(route,body,signal){
             const data=await aiDestinationCall(input.payload,guard);guard();
             await liveCheck(p,t);guard();
             const result=aiDestinationResult(data.destination,input.candidates);
+            resetMoveChoices(p);el('moveDestination').value=result.folder?.id||'';
             el('folderSuggestion').textContent=(result.folder?'Suggested destination: '+result.folder.path:'No clear match; keep current folder.')+'\n'+result.reason+'\nAI suggestion only; not saved or approved. No files moved.'+(Number.isFinite(data.spentNanoUSD)?'\nEstimated monthly app spend: $'+(data.spentNanoUSD/1e9).toFixed(4):'');
             return;
           }
@@ -13277,11 +13393,11 @@ async function nativeMediaPost(route,body,signal){
             refresh(p.id);el('status').textContent='Individual owner review saved locally. Add this item to a batch preview.';return;
           }
         });
-      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';}
+      }catch(e){verifiedBatch=null;el('status').textContent=e.message;el('diff').textContent='';if(action==='load')clearImage();if(action==='suggestFolder'&&t===ticket)el('folderSuggestion').textContent='Suggestion unavailable: '+e.message+' No files moved.';if(action==='movePreview'&&t===ticket)el('movePreviewText').textContent='Move preview blocked: '+e.message+' No files moved.';}
       finally{busy=false;controls();}
     }
     function safe(fn){if(busy)return;try{fn();}catch(e){el('status').textContent=e.message;}}
-    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
+    function clear(){ticket++;verifiedBatch=null;receiptObservation=null;el('folderSuggestion').textContent='';resetMoveChoices();el('receiptList').replaceChildren();el('receiptDiff').textContent='';el('receiptStatus').textContent='';clearImage();selection.clear();opened=null;ctx=null;el('list').replaceChildren();el('source').textContent='';el('before').textContent='';el('diff').textContent='';el('name').value='';el('desc').value='';el('tags').value='';el('status').textContent='';}
     aiApprovalClose=()=>{if(dlg.open)dlg.close();clear();};
     aiApprovalOpen=()=>{if(busy||dlg.open)return;advancedSort.open=false;try{ctx=aiReviewWorkspace();epoch=state.authEpoch;dlg.showModal();refresh();}catch(e){if(!dlg.open)dlg.showModal();el('status').textContent=e.message;controls();}};
     btn.addEventListener('click',aiApprovalOpen);el('close').addEventListener('click',()=>dlg.close());dlg.addEventListener('close',clear);
@@ -13290,10 +13406,11 @@ async function nativeMediaPost(route,body,signal){
     el('limit').addEventListener('change',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('list').addEventListener('change',()=>safe(showItem));
     for(const [n,d] of [['prev',-1],['next',1]])el(n).addEventListener('click',()=>safe(()=>{el('list').selectedIndex=Math.max(0,Math.min(el('list').options.length-1,el('list').selectedIndex+d));showItem();}));
-    for(const n of editable)el(n).addEventListener('input',()=>{el('folderSuggestion').textContent='';el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
+    for(const n of editable)el(n).addEventListener('input',()=>{clearMovePreview();el('folderSuggestion').textContent='';el('attest').checked=false;verifiedBatch=null;el('diff').textContent='';if(opened)selection.delete(opened.id);controls();});
     el('attest').addEventListener('change',controls);
+    el('moveDestination').addEventListener('change',()=>{clearMovePreview();controls();});
     el('receiptList').addEventListener('change',()=>safe(()=>{receiptObservation=null;el('receiptDiff').textContent='';const r=aiMetadataReceipts(ctx).find(x=>x.id===el('receiptList').value);if(r)showReceipt(r,null);controls();}));
-    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder'])el(n).addEventListener('click',()=>void run(n));
+    for(const n of ['load','save','review','revoke','preview','export','stageMeta','stageNames','receipts','observeReceipt','resolveReceipt','suggestFolder','movePreview'])el(n).addEventListener('click',()=>void run(n));
     el('clear').addEventListener('click',()=>safe(()=>{selection.clear();refresh(el('list').value);}));
     el('toggle').addEventListener('click',()=>safe(()=>{
       const p=current();if(selection.has(p.id))selection.delete(p.id);
