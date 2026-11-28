@@ -1,0 +1,39 @@
+# One-time publisher for the verified AI proposal inbox.
+name: Publish v3.0.3 AI review inbox
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v303-ai-review.yml'
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'zackadoorie-cpu/jacks-image-vault' &&
+      startsWith(github.event.head_commit.message, 'release: v3.0.3 AI')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify merged PR, successful CI, and exact approved source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view v3.0.3 --repo "$REPO" >/dev/null 2>&1; then
+            echo "v3.0.3 already published."
+            exit 0
+          fi
+          if gh api "repos/$REPO/git/ref/tags/v3.0.3" >/dev/null 2>&1; then
+            exit 1
+          fi
+          gh pr view 137 --repo "$REPO" --json state,mergedAt --jq 'select(.state == "MERGED" and .mergedAt != null) | .mergedAt' | grep -q .
+          test "$(gh api "repos/$REPO/actions/runs/46143895436" --jq .conclusion)" = success
+          test "$(gh api "repos/$REPO/actions/runs/46143895436" --jq .head_sha)" = 072c4c9525e5d67001d57f72cfdde281ff2883b1
+          test "$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = 442295d808cb211ac601279b7c8dafe22b8f182d
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$REPO" --ref main -f version=3.0.3
