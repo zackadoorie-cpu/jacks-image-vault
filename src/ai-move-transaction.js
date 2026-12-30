@@ -174,6 +174,7 @@ function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,wri
  const read=()=>readObservation(p,ctx,readDrive,readSheet,guard);
  return {...journal,guard,confirm,now,read,
   async revalidate(){
+   ensureHistoryRoom(storage,ctx);
    await verifyGrants(ctx,readDrive,readSheet,guard);
    await verifyPolicyAndProtection(p,ctx,readSheet,guard);
    const fresh=await revalidate();guard();return fresh;
@@ -199,7 +200,7 @@ function liveAdapter(plan,ctx,{storage,guard,confirm,now,readDrive,readSheet,wri
 // A single atomic archive-and-clear record in the existing journal key would
 // break older clients. Instead archive first, then compare-and-clear active.
 // Repeating after a crash between the two is idempotent.
-const HISTORY_LIMIT=50,HISTORY_BYTES=600000;
+const HISTORY_LIMIT=50,HISTORY_KEEP=25,HISTORY_BYTES=600000;
 function historyKey(ctx){return storageKey(ctx).replace('-journal-','-history-');}
 function historyParse(raw,ctx){
  if(raw===null)return [];
@@ -219,6 +220,32 @@ function historyParse(raw,ctx){
 function historyText(entries,ctx){
  const raw=JSON.stringify({schema:1,account:ctx.account,sheetId:ctx.sheetId,entries});historyParse(raw,ctx);return raw;
 }
+// Reserve a history slot before starting a new cloud mutation. Existing
+// journals must remain recoverable even when older clients filled the history.
+function historyCapacity(raw,ctx){
+ const count=historyParse(raw,ctx).length;
+ return {count,limit:HISTORY_LIMIT,keep:HISTORY_KEEP,canPrune:count>HISTORY_KEEP};
+}
+function ensureHistoryRoom(storage,ctx){
+ const h=historyCapacity(storage.getItem(historyKey(ctx)),ctx);
+ if(h.count>=h.limit)throw Error('Move history is full. Export it and free history space before starting another move.');
+ return h;
+}
+// Explicitly approved retention of a chronological suffix only. The caller
+// must hold the same move lock and confirm the exact exported snapshot.
+function pruneHistory(storage,ctx,exportedRaw,guard){
+ const hk=historyKey(ctx),key=storageKey(ctx);
+ guard();const raw=storage.getItem(hk),active=storage.getItem(key),entries=historyParse(raw,ctx);
+ if(raw===null||raw!==exportedRaw)throw Error('Move history changed. Export the current history again.');
+ if(entries.length<=HISTORY_KEEP)throw Error('No older move history needs removal.');
+ const kept=entries.slice(-HISTORY_KEEP),removed=entries.slice(0,-HISTORY_KEEP);
+ const j=journalParse(active,ctx);
+ if(j&&removed.some(e=>journalText(e.journal,ctx)===journalText(j,ctx)))throw Error('Cannot remove history needed by the active move journal.');
+ const next=historyText(kept,ctx);
+ guard();if(storage.getItem(hk)!==raw||storage.getItem(key)!==active)throw Error('Move storage changed. Export again.');
+ storage.setItem(hk,next);if(storage.getItem(hk)!==next)throw Error('Move history persistence failed.');
+ return {removed:removed.length,kept:kept.length};
+}
 function archiveObservation(storage,ctx,expected,seen,at,guard){
  const key=storageKey(ctx),hk=historyKey(ctx),j=journalParse(expected,ctx);
  if(!j||!seen||seen.status!=='observed-after')throw Error('Only a matching final state may be archived; unresolved original or mixed states remain blocked.');
@@ -229,6 +256,7 @@ function archiveObservation(storage,ctx,expected,seen,at,guard){
  const prior=entries.find(e=>journalText(e.journal,ctx)===canonical);
  if(prior&&(prior.status!==seen.status||prior.version!==seen.version))throw Error('Archived observation conflicts.');
  if(!prior){
+  if(entries.length>=HISTORY_LIMIT)throw Error('Move history is full. Export it and free space, then archive this verified record. Active journal retained.');
   const next=historyText([...entries,{journal:j,status:seen.status,version:seen.version,at}],ctx);
   guard();if(storage.getItem(hk)!==raw||storage.getItem(key)!==expected)throw Error('Move storage changed.');
   storage.setItem(hk,next);if(storage.getItem(hk)!==next)throw Error('Move history persistence failed.');
@@ -273,4 +301,4 @@ function undoPlan(raw,ctx,index,observed,catalog){
  return validatePlan({...p,version:e.version,source:p.destination,destination:p.source,before:p.after,after:p.before,categoryEvidenceRows:catalog.evidenceRows},ctx);
 }
 
-module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,archiveObservation,recoverSheet,undoCandidate,undoPlan};
+module.exports={validatePlan,observe,journalParse,journalText,execute,requestPlan,typedRow,storageKey,storageAdapter,verifyGrants,readObservation,recoveryObservation,POLICY_LABEL,POLICY_TEXT,policyAllowed,protectedTarget,verifyPolicyAndProtection,liveAdapter,historyKey,historyParse,historyText,historyCapacity,ensureHistoryRoom,pruneHistory,archiveObservation,recoverSheet,undoCandidate,undoPlan};

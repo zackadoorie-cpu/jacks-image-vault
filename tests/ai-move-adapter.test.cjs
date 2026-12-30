@@ -76,3 +76,9 @@ test('browser bundle matches portable transaction source and keeps write transpo
  assert.match(section,/verifyPolicyAndProtection/);assert.match(section,/driveRenameAuthorize/);assert.match(section,/sheetWriteAuthorize/);assert.match(section,/FINAL APPROVAL/);assert.match(section,/aiMoveTransaction\.execute/);
  assert.doesNotMatch(section,/method:\s*['"](?:POST|PATCH|PUT)|addParents|removeParents/);
 });
+test('history capacity blocks new live mutations before a journal or API write',async()=>{
+ const f=fixture(),entry=i=>({journal:{schema:1,phase:'synced',at:i+1,plan:{...p,fileId:'history_image_'+String(i).padStart(4,'0')},driveVersion:'8'},status:'observed-after',version:'8',at:i+2});
+ const raw=tx.historyText(Array.from({length:50},(_,i)=>entry(i)),ctx);f.store.setItem(tx.historyKey(ctx),raw);
+ await assert.rejects(tx.execute(p,ctx,f.a),/history is full/);
+ assert.deepEqual(f.calls,[]);assert.equal(f.j(),null);assert.equal(f.store.getItem(tx.historyKey(ctx)),raw);
+});
