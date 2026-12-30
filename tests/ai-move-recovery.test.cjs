@@ -43,3 +43,34 @@ test('cancel, changed version, wrong account, category drift and lost response f
   if(fail==='lost')assert.equal(tx.journalParse(f.s.getItem(key),ctx).phase,'sheet-submitting');
  }
 });
+
+const historical=i=>({journal:{schema:1,phase:'synced',at:i+1,plan:{...p,fileId:'history_image_'+String(i).padStart(4,'0')},driveVersion:'8'},status:'observed-after',version:'8',at:i+2});
+test('full history can be exported and pruned without clearing an existing active journal',()=>{
+ const s=storage(),entries=Array.from({length:50},(_,i)=>historical(i)),exported=tx.historyText(entries,ctx);
+ s.setItem(hk,exported);s.setItem(key,raw('synced'));
+ assert.equal(tx.historyCapacity(exported,ctx).count,50);
+ assert.throws(()=>tx.ensureHistoryRoom(s,ctx),/history is full/);
+ assert.throws(()=>tx.archiveObservation(s,ctx,raw('synced'),final,52,()=>{}),/history is full/);
+ assert.equal(s.getItem(key),raw('synced'));assert.equal(s.getItem(hk),exported);
+ assert.throws(()=>tx.pruneHistory(s,ctx,tx.historyText(entries.slice(1),ctx),()=>{}),/changed/);
+ assert.equal(s.getItem(hk),exported);
+ assert.deepEqual(tx.pruneHistory(s,ctx,exported,()=>{}),{removed:25,kept:25});
+ assert.deepEqual(tx.historyParse(s.getItem(hk),ctx),entries.slice(25));assert.equal(s.getItem(key),raw('synced'));
+ tx.archiveObservation(s,ctx,raw('synced'),final,52,()=>{});
+ assert.equal(s.getItem(key),null);assert.equal(tx.ensureHistoryRoom(s,ctx).count,26);
+ assert.equal(tx.historyParse(s.getItem(hk),ctx).at(-1).journal.plan.fileId,p.fileId);
+});
+test('pruning refuses stale history, invalid workspace and active archived prefix',()=>{
+ const s=storage(),entries=Array.from({length:50},(_,i)=>historical(i)),exported=tx.historyText(entries,ctx);
+ s.setItem(hk,exported);s.setItem(key,tx.journalText(entries[0].journal,ctx));
+ assert.throws(()=>tx.pruneHistory(s,ctx,exported,()=>{}),/active move journal/);assert.equal(s.getItem(hk),exported);
+ s.removeItem(key);let checks=0;
+ assert.throws(()=>tx.pruneHistory(s,ctx,exported,()=>{if(++checks===2)s.setItem(hk,tx.historyText(entries.slice(1),ctx));}),/storage changed/);
+ assert.equal(tx.historyParse(s.getItem(hk),ctx).length,49);
+ assert.throws(()=>tx.pruneHistory(s,{...ctx,account:'account000009'},exported,()=>{}),/changed/);
+});
+test('interrupted archive already present at capacity can still clear its journal idempotently',()=>{
+ const s=storage(),entries=Array.from({length:50},(_,i)=>historical(i)),last=entries.at(-1);
+ const saved=tx.journalText(last.journal,ctx),h=tx.historyText(entries,ctx);s.setItem(key,saved);s.setItem(hk,h);
+ tx.archiveObservation(s,ctx,saved,final,52,()=>{});assert.equal(s.getItem(key),null);assert.equal(s.getItem(hk),h);
+});

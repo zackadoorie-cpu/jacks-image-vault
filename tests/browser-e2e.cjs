@@ -2157,6 +2157,43 @@ async function main(){
     assert.match(await p.locator('#activityList').innerText(),/Approved Sheet review restored/);
     assert.equal((await p.evaluate(()=>JSON.stringify(localStorage))).includes('fake-e2e-token'),false);
   }finally{await approvals.ctx.close();}
+  // Reverse-move controls: use fabricated archived records, never cloud writes.
+  const moves=await fixturePage(browser,url,{uiBench:true});
+  try{
+    const p=moves.page,account='fixture_permission_123456789',sheetId='fixture_sheet_123456789';
+    const context={account,sheetId},tx=require('../src/ai-move-transaction.js');
+    const plan={schema:1,kind:'read-only-preview',...context,manifestTabId:5,fileId:id,name:fake.name,mime:fake.mimeType,size:Number(fake.size),version:'7',checksum:'a'.repeat(32),source:{id:'fixture_source_123456789',path:'Memes/Inbox'},destination:{id:'fixture_dest_123456789',path:'Memes/Cats'},row:2,before:{B:'Memes/Inbox',L:'Inbox'},after:{B:'Memes/Cats',L:'Cats'},categoryEvidenceRows:1};
+    const entries=Array.from({length:50},(_,i)=>({journal:{schema:1,phase:'synced',at:i+1,plan:{...plan,fileId:'fixture_history_'+String(i).padStart(4,'0')},driveVersion:'8'},status:'observed-after',version:'8',at:i+2}));
+    const key=tx.historyKey(context),raw=tx.historyText(entries,context);
+    await p.locator('#connectButton').click();
+    await p.waitForFunction(()=>document.querySelector('#commandSnapshot')?.textContent==='2',null,{timeout:18000});
+    await p.evaluate(({key,raw})=>{localStorage.setItem(key,raw);const s=window.__uiBench.state;s.lastDiscoveryAt=1;s.discoveryError=null;s.folderSources=[];s.libraryRoots=[];},{key,raw});
+    await openDisclosure(p,'#sidebarAppMenu');
+    await p.getByRole('button',{name:'AI Review',exact:true}).click();
+    const dlg=p.getByRole('dialog',{name:'AI Review workspace'}),ar=n=>dlg.locator('[data-ar="'+n+'"]');
+    await dlg.getByText('Move recovery',{exact:true}).click();
+    assert.match(await ar('historyStatus').innerText(),/50 \/ 50 saved moves.*History full/);
+    assert.equal(await ar('historyPrune').isDisabled(),true,'Export required before pruning');
+    await ar('undoList').selectOption('49');
+    await ar('undoPreview').click();
+    await p.waitForFunction(()=>document.querySelector('[data-ar="undoText"]').textContent.includes('Reverse preview blocked: Saved folder mappings changed.'),null,{timeout:10000});
+    assert.equal(await ar('undoList').inputValue(),'49','Failed reverse preview retains unchanged selection');
+    assert.equal(await ar('undoApply').isDisabled(),true,'Failed preview cannot be approved');
+    assert.equal(await ar('movePreviewText').textContent(),'','Reverse errors must not appear in forward status');
+    const [download]=await Promise.all([p.waitForEvent('download'),ar('moveHistory').click()]);
+    const stream=await download.createReadStream();const chunks=[];for await(const chunk of stream)chunks.push(chunk);
+    assert.equal(Buffer.concat(chunks).toString(),raw,'Exact current history exported before prune');
+    await p.waitForFunction(()=>!document.querySelector('[data-ar="historyPrune"]').disabled);
+    p.once('dialog',d=>void d.dismiss());await ar('historyPrune').click();
+    await p.waitForFunction(()=>!document.querySelector('[data-ar="historyPrune"]').disabled);
+    assert.equal(await p.evaluate(k=>localStorage.getItem(k),key),raw,'Cancel preserves all history');
+    p.once('dialog',d=>void d.accept());await ar('historyPrune').click();
+    await p.waitForFunction(()=>document.querySelector('[data-ar="historyStatus"]').textContent.includes('25 / 50 saved moves'));
+    assert.deepEqual(tx.historyParse(await p.evaluate(k=>localStorage.getItem(k),key),context),entries.slice(25));
+    assert.equal(await ar('undoApply').isDisabled(),true);assert.equal(await ar('historyPrune').isDisabled(),true);
+    assert.equal(moves.requests.filter(method=>method!=='GET').length,0,'Review errors and retention never write to Drive or Sheets');
+    console.log('PASS: reverse feedback, history export, cancelled prune and verified local retention.');
+  }finally{await moves.ctx.close();}
   // Theme persistence, token-free opt-in reconnect and wrong-account fail closed.
   const auto=await fixturePage(browser,url);
   try{
